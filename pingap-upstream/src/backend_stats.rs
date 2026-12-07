@@ -50,6 +50,7 @@ impl ConsecutiveCounters {
 pub struct BackendStats {
     failure_status_codes: Option<HashSet<StatusCode>>,
     interval: Duration,
+    slow_threshold: Option<Duration>,
     /// Requests and failures per backend over `interval`, each keyed by
     /// the address itself. One estimator keyed by `"total-<addr>"` and
     /// `"failure-<addr>"` used to format two strings per response.
@@ -70,6 +71,7 @@ impl BackendStats {
         let interval = interval.max(Duration::from_millis(1));
         Self {
             interval,
+            slow_threshold: None,
             total: Rate::new(interval),
             failure: Rate::new(interval),
             failure_status_codes: if failure_status_codes.is_empty() {
@@ -78,6 +80,68 @@ impl BackendStats {
                 Some(failure_status_codes)
             },
             consecutive_counters: DashMap::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn with_slow_threshold(
+        mut self,
+        slow_threshold: Option<Duration>,
+    ) -> Self {
+        self.slow_threshold = slow_threshold.filter(|d| !d.is_zero());
+        self
+    }
+
+    pub fn slow_threshold(&self) -> Option<Duration> {
+        self.slow_threshold
+    }
+
+    pub fn matches_config(
+        &self,
+        interval: Duration,
+        failure_status_codes: &[u16],
+        slow_threshold: Option<Duration>,
+    ) -> bool {
+        if self.interval != interval.max(Duration::from_millis(1)) {
+            return false;
+        }
+        if self.slow_threshold != slow_threshold.filter(|d| !d.is_zero()) {
+            return false;
+        }
+        let requested = failure_status_codes
+            .iter()
+            .flat_map(|code| StatusCode::from_u16(*code).ok())
+            .collect::<HashSet<StatusCode>>();
+        match &self.failure_status_codes {
+            None => requested.is_empty(),
+            Some(existing) => existing == &requested,
+        }
+    }
+
+    pub fn retain_addresses(&self, live_addrs: &HashSet<String>) {
+        self.consecutive_counters
+            .retain(|addr, _| live_addrs.contains(addr));
+    }
+
+    pub fn copy_consecutive_from(
+        &self,
+        old: &Self,
+        allowed_addrs: &HashSet<String>,
+    ) {
+        for entry in &old.consecutive_counters {
+            let addr = entry.key();
+            if !allowed_addrs.contains(addr) {
+                continue;
+            }
+            let counters = ConsecutiveCounters {
+                failures: AtomicU32::new(
+                    entry.failures.load(Ordering::Relaxed),
+                ),
+                successes: AtomicU32::new(
+                    entry.successes.load(Ordering::Relaxed),
+                ),
+            };
+            self.consecutive_counters.insert(addr.clone(), counters);
         }
     }
 
@@ -110,14 +174,31 @@ impl BackendStats {
         self.record(address, true);
     }
 
-    /// Records a response; returns whether it counts as a failure.
-    pub fn on_response(&self, address: &str, status: StatusCode) -> bool {
-        let failure = self.failure_status_codes.as_ref().map_or_else(
+    /// Records a response with optional upstream response-header latency;
+    /// returns whether it counts as a failure (`status` failure or Slow
+    /// Outlier when `header_latency > slow_threshold`).
+    pub fn on_response_with_latency(
+        &self,
+        address: &str,
+        status: StatusCode,
+        header_latency: Option<Duration>,
+    ) -> bool {
+        let status_failure = self.failure_status_codes.as_ref().map_or_else(
             || status.is_server_error(),
             |codes| codes.contains(&status),
         );
+        let slow_failure = self
+            .slow_threshold
+            .zip(header_latency)
+            .is_some_and(|(threshold, latency)| latency > threshold);
+        let failure = status_failure || slow_failure;
         self.record(address, failure);
         failure
+    }
+
+    /// Records a response; returns whether it counts as a failure.
+    pub fn on_response(&self, address: &str, status: StatusCode) -> bool {
+        self.on_response_with_latency(address, status, None)
     }
 
     /// The requests and failures of the last `interval`.
@@ -305,5 +386,114 @@ mod tests {
             let window = stats.get_window_stats("127.0.0.1:8080");
             assert_eq!(true, window.failure_rate_percent <= 100.0);
         }
+    }
+
+    #[test]
+    fn test_matches_config_retain_and_copy_consecutive() {
+        let stats = BackendStats::new(Duration::from_secs(10), vec![502, 503])
+            .with_slow_threshold(Some(Duration::from_millis(250)));
+        assert!(stats.matches_config(
+            Duration::from_secs(10),
+            &[503, 502, 502],
+            Some(Duration::from_millis(250))
+        ));
+        assert!(!stats.matches_config(
+            Duration::from_secs(5),
+            &[502],
+            Some(Duration::from_millis(250))
+        ));
+        assert!(!stats.matches_config(
+            Duration::from_secs(10),
+            &[],
+            Some(Duration::from_millis(250))
+        ));
+        assert!(!stats.matches_config(
+            Duration::from_secs(10),
+            &[502, 503],
+            None
+        ));
+        assert!(!stats.matches_config(
+            Duration::from_secs(10),
+            &[502, 503],
+            Some(Duration::from_millis(500))
+        ));
+
+        stats.on_response("127.0.0.1:8001", StatusCode::BAD_GATEWAY);
+        stats.on_response("127.0.0.1:8001", StatusCode::BAD_GATEWAY);
+        stats.on_response("127.0.0.1:8002", StatusCode::OK);
+        stats.on_response("127.0.0.1:8003", StatusCode::BAD_GATEWAY);
+
+        let copied = BackendStats::new(Duration::from_secs(20), vec![]);
+        let allowed = HashSet::from([
+            "127.0.0.1:8001".to_string(),
+            "127.0.0.1:8002".to_string(),
+        ]);
+        copied.copy_consecutive_from(&stats, &allowed);
+        assert_eq!(2, copied.get_consecutive_failures("127.0.0.1:8001"));
+        assert_eq!(1, copied.get_consecutive_successes("127.0.0.1:8002"));
+        assert_eq!(0, copied.get_consecutive_failures("127.0.0.1:8003"));
+
+        let retained = HashSet::from(["127.0.0.1:8001".to_string()]);
+        stats.retain_addresses(&retained);
+        assert_eq!(2, stats.get_consecutive_failures("127.0.0.1:8001"));
+        assert_eq!(0, stats.get_consecutive_successes("127.0.0.1:8002"));
+    }
+
+    #[test]
+    fn test_slow_outlier_latency_threshold() {
+        let stats = BackendStats::new(Duration::from_secs(60), vec![])
+            .with_slow_threshold(Some(Duration::from_millis(200)));
+        assert_eq!(Some(Duration::from_millis(200)), stats.slow_threshold());
+        let addr = "127.0.0.1:8080";
+
+        // At threshold (<= 200ms) is not a Slow Outlier failure.
+        assert_eq!(
+            false,
+            stats.on_response_with_latency(
+                addr,
+                StatusCode::OK,
+                Some(Duration::from_millis(200)),
+            )
+        );
+        assert_eq!(1, stats.get_consecutive_successes(addr));
+        assert_eq!(0, stats.get_consecutive_failures(addr));
+
+        // Exceeding threshold (> 200ms) on 200 OK counts as a failure.
+        assert_eq!(
+            true,
+            stats.on_response_with_latency(
+                addr,
+                StatusCode::OK,
+                Some(Duration::from_millis(201)),
+            )
+        );
+        assert_eq!(0, stats.get_consecutive_successes(addr));
+        assert_eq!(1, stats.get_consecutive_failures(addr));
+
+        // Slow AND 5xx counts as 1 request / 1 failure (no double-counting).
+        assert_eq!(
+            true,
+            stats.on_response_with_latency(
+                addr,
+                StatusCode::BAD_GATEWAY,
+                Some(Duration::from_millis(500)),
+            )
+        );
+        assert_eq!(2, stats.get_consecutive_failures(addr));
+        let window = stats.get_window_stats(addr);
+        assert_eq!(3, window.total_requests);
+
+        // Zero threshold is normalized to None.
+        let disabled = BackendStats::new(Duration::from_secs(60), vec![])
+            .with_slow_threshold(Some(Duration::ZERO));
+        assert_eq!(None, disabled.slow_threshold());
+        assert_eq!(
+            false,
+            disabled.on_response_with_latency(
+                addr,
+                StatusCode::OK,
+                Some(Duration::from_secs(10)),
+            )
+        );
     }
 }

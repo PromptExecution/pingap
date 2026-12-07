@@ -28,7 +28,8 @@ use arc_swap::{ArcSwap, ArcSwapOption};
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use pingap_certificate::{
-    validate_certificates_tls_for_backend, validate_servers_tls_for_backend,
+    validate_certificates_tls_for_backend,
+    validate_dual_certificate_client_auth, validate_servers_tls_for_backend,
     validate_streams_tls_for_backend,
 };
 use pingap_config::{
@@ -129,6 +130,63 @@ async fn reload_changed_certificate_files(config_manager: &ConfigManager) {
         try_reload_certificate_files(&config.certificates)
     };
     report_certificate_reload(updated, errors).await;
+}
+
+async fn reload_changed_listener_tls_files(config_manager: &ConfigManager) {
+    let (updated_servers, server_errors, updated_streams, stream_errors) = {
+        let _guard = config_manager.lock_current_config().await;
+        let config = config_manager.get_current_config();
+        let (u_srv, e_srv) =
+            pingap_proxy::try_reload_server_tls_files(&config.servers);
+        let (u_str, e_str) =
+            pingap_proxy::try_reload_stream_tls_files(&config.streams);
+        (u_srv, e_srv, u_str, e_str)
+    };
+    if !updated_servers.is_empty() {
+        info!(
+            target: LOG_TARGET,
+            servers = updated_servers.join(","),
+            "reload server TLS client auth files success"
+        );
+        send_notification(NotificationData {
+            category: "reload_config".to_string(),
+            level: NotificationLevel::Info,
+            message: format_reload_message("Server", &updated_servers),
+            ..Default::default()
+        })
+        .await;
+    }
+    if !updated_streams.is_empty() {
+        info!(
+            target: LOG_TARGET,
+            streams = updated_streams.join(","),
+            "reload stream TLS client auth files success"
+        );
+        send_notification(NotificationData {
+            category: "reload_config".to_string(),
+            level: NotificationLevel::Info,
+            message: format_reload_message("Stream", &updated_streams),
+            ..Default::default()
+        })
+        .await;
+    }
+    let all_errors: Vec<String> =
+        server_errors.into_iter().chain(stream_errors).collect();
+    if !all_errors.is_empty() {
+        let errors = all_errors.join(";");
+        error!(
+            target: LOG_TARGET,
+            error = errors,
+            "reload listener TLS client auth fail"
+        );
+        send_notification(NotificationData {
+            category: "reload_config_fail".to_string(),
+            level: NotificationLevel::Error,
+            message: errors,
+            ..Default::default()
+        })
+        .await;
+    }
 }
 
 /// Logs and notifies what a reload of the certificates did.
@@ -423,6 +481,7 @@ fn copy_hot_reload_basic(
     target.webhook_retries = source.webhook_retries;
     target.log_level.clone_from(&source.log_level);
     target.trusted_proxies.clone_from(&source.trusted_proxies);
+    target.shutdown_drain_delay = source.shutdown_drain_delay;
     target.error_template.clone_from(&source.error_template);
 }
 
@@ -563,6 +622,7 @@ fn merge_certificates(
         conf.map(|conf| CertificateConf {
             tls_cert: None,
             tls_key: None,
+            remark: None,
             ..conf.clone()
         })
     };
@@ -609,7 +669,11 @@ fn merge_certificates(
         if same_settings {
             if let Some(running) = before {
                 changes.kept.insert(name.clone());
-                changes.merged.insert(name.clone(), running.clone());
+                let mut merged = running.clone();
+                if let Some(after_conf) = after {
+                    merged.remark.clone_from(&after_conf.remark);
+                }
+                changes.merged.insert(name.clone(), merged);
             }
             continue;
         }
@@ -664,6 +728,13 @@ fn merge_stream_runtime_fields(
     target.max_connections = source.max_connections;
     target.allow_ips.clone_from(&source.allow_ips);
     target.deny_ips.clone_from(&source.deny_ips);
+    if target.global_certificates == Some(true)
+        && source.global_certificates == Some(true)
+    {
+        target.tls_client_ca.clone_from(&source.tls_client_ca);
+        target.tls_client_auth.clone_from(&source.tls_client_auth);
+        target.tls_client_crl.clone_from(&source.tls_client_crl);
+    }
     target.remark.clone_from(&source.remark);
     *target != old
 }
@@ -679,6 +750,26 @@ fn merge_hot_reload_streams(
         {
             changed = true;
         }
+    }
+    changed
+}
+
+fn merge_server_client_auth_fields(
+    target: &mut pingap_config::ServerConf,
+    source: &pingap_config::ServerConf,
+) -> bool {
+    if target.global_certificates != Some(true)
+        || source.global_certificates != Some(true)
+    {
+        return false;
+    }
+    let changed = target.tls_client_ca != source.tls_client_ca
+        || target.tls_client_auth != source.tls_client_auth
+        || target.tls_client_crl != source.tls_client_crl;
+    if changed {
+        target.tls_client_ca.clone_from(&source.tls_client_ca);
+        target.tls_client_auth.clone_from(&source.tls_client_auth);
+        target.tls_client_crl.clone_from(&source.tls_client_crl);
     }
     changed
 }
@@ -739,6 +830,16 @@ fn merge_server_runtime_fields(
         any_changed = true;
         runtime_changed = true;
     }
+    if merge_server_client_auth_fields(target, source) {
+        any_changed = true;
+        runtime_changed = true;
+    }
+    #[cfg(feature = "tracing")]
+    if target.otlp_exporter != source.otlp_exporter {
+        target.otlp_exporter.clone_from(&source.otlp_exporter);
+        any_changed = true;
+        runtime_changed = true;
+    }
     if target.access_log != source.access_log
         && pingap_proxy::can_hot_reload_server_access_log(
             name,
@@ -767,6 +868,11 @@ fn restore_server_runtime_fields(
     target.deny_ips.clone_from(&source.deny_ips);
     target.min_send_rate = source.min_send_rate;
     target.total_drain_timeout = source.total_drain_timeout;
+    target.tls_client_ca.clone_from(&source.tls_client_ca);
+    target.tls_client_auth.clone_from(&source.tls_client_auth);
+    target.tls_client_crl.clone_from(&source.tls_client_crl);
+    #[cfg(feature = "tracing")]
+    target.otlp_exporter.clone_from(&source.otlp_exporter);
     target.access_log.clone_from(&source.access_log);
 }
 
@@ -900,8 +1006,8 @@ async fn reload_streams_runtime(
 ///    - Webhook settings (`webhook`, `webhook_type`, `webhook_notifications`,
 ///      `webhook_batch_window`, `webhook_batch_max_events`,
 ///      `webhook_min_level`, `webhook_headers`, `webhook_secret`,
-///      `webhook_template`, `webhook_retries`), `log_level`, and
-///      `trusted_proxies`
+///      `webhook_template`, `webhook_retries`), `log_level`,
+///      `trusted_proxies`, and `shutdown_drain_delay`
 /// 4. Sends notifications for successful updates
 /// 5. If hot_reload_only=false and there are non-hot-reloadable changes,
 ///    triggers a full server restart
@@ -940,6 +1046,21 @@ async fn apply_config_without_restart(
             .map_err(|e| e.to_string())?;
         validate_certificates_tls_for_backend(&checked.certificates)
             .map_err(|e| e.to_string())?;
+        validate_dual_certificate_client_auth(&checked.certificates)
+            .map_err(|e| e.to_string())?;
+        #[cfg(feature = "tracing")]
+        for (name, server) in checked.servers.iter() {
+            if let Some(otlp_exporter) = server
+                .otlp_exporter
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
+                pingap_otel::validate_endpoint(otlp_exporter).map_err(|e| {
+                    format!("server \"{name}\" is invalid: {e}")
+                })?;
+            }
+        }
         plugin::validate_plugin_references(&checked).map_err(|e| e.to_string())
     })
     .await
@@ -1055,6 +1176,8 @@ async fn apply_config_without_restart(
             .basic
             .trusted_proxies
             .clone_from(&new_config.basic.trusted_proxies);
+        hot_reload_config.basic.shutdown_drain_delay =
+            new_config.basic.shutdown_drain_delay;
         let error_template_changed = hot_reload_config.basic.error_template
             != new_config.basic.error_template;
         if error_template_changed {
@@ -1481,6 +1604,9 @@ async fn apply_config_without_restart(
             return Ok(false);
         }
         // update current config to what is running now
+        crate::process::set_shutdown_drain_delay(
+            running_config.basic.shutdown_drain_delay,
+        );
         config_manager.set_current_config(running_config);
         // Said once the entries are running: the service looks for them
         // there.
@@ -1513,6 +1639,9 @@ async fn apply_config_without_restart(
     }
     // restart mode
     // update current config to what is running now
+    crate::process::set_shutdown_drain_delay(
+        running_config.basic.shutdown_drain_delay,
+    );
     config_manager.set_current_config(running_config);
     pingap_acme::hand_over(&handed_to_acme);
 
@@ -1841,6 +1970,7 @@ async fn run_diff_and_update_config(
         };
     // The document may be as it was while the files it points at are not.
     reload_changed_certificate_files(&config_manager).await;
+    reload_changed_listener_tls_files(&config_manager).await;
     new_config
 }
 
@@ -2431,6 +2561,7 @@ locations = ["api"]
             super::ONLY_HOT_RELOAD
                 .store(false, std::sync::atomic::Ordering::Relaxed);
             pingap_core::set_trusted_proxies(&None);
+            crate::process::set_shutdown_drain_delay(None);
         }
     }
 
@@ -2456,6 +2587,8 @@ locations = ["api"]
     async fn test_apply_config_hot_reloads_basic_log_level_and_trusted_proxies()
     {
         let _lock = APPLY_CONFIG_TEST_LOCK.lock().await;
+        let _shutdown_lock =
+            crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
         let _reset = GlobalTestReset;
 
         let base = test_pingap_config(
@@ -2530,6 +2663,8 @@ trusted_proxies = ["10.0.0.0/8"]
     async fn test_apply_config_restart_mode_skips_false_restarts_and_keeps_acme_http()
      {
         let _lock = APPLY_CONFIG_TEST_LOCK.lock().await;
+        let _shutdown_lock =
+            crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
         let _reset = GlobalTestReset;
         super::set_acme_here(true, false);
 
@@ -2624,6 +2759,8 @@ log_level = "info"
     async fn test_apply_config_hot_reloads_server_runtime_and_keeps_listener_restarts()
      {
         let _lock = APPLY_CONFIG_TEST_LOCK.lock().await;
+        let _shutdown_lock =
+            crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
         let _reset = GlobalTestReset;
 
         let dir = tempfile::tempdir().unwrap();
@@ -2835,6 +2972,8 @@ min_send_rate = "4096B"
     #[tokio::test]
     async fn test_reload_streams_runtime_forgets_removed_stream_metrics() {
         let _lock = APPLY_CONFIG_TEST_LOCK.lock().await;
+        let _shutdown_lock =
+            crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
         let _reset = GlobalTestReset;
 
         let pid = std::process::id();
@@ -2872,6 +3011,8 @@ min_send_rate = "4096B"
     #[tokio::test]
     async fn test_preview_left_for_restart_is_pure_and_accurate() {
         let _lock = APPLY_CONFIG_TEST_LOCK.lock().await;
+        let _shutdown_lock =
+            crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
         let _reset = GlobalTestReset;
         super::set_acme_here(true, false);
 
@@ -2905,6 +3046,8 @@ upstream = "api"
         let mut hot = base.clone();
         hot.basic.log_level = Some("debug".to_string());
         hot.basic.trusted_proxies = Some(vec!["192.168.0.0/16".to_string()]);
+        hot.basic.shutdown_drain_delay =
+            Some(std::time::Duration::from_secs(10));
         hot.basic.error_template = Some("err:{{content}}".to_string());
         hot.basic.webhook = Some("https://hook.test/updated".to_string());
         hot.basic.webhook_secret = Some("secret-updated".to_string());
@@ -3017,5 +3160,420 @@ upstream = "api"
             )
             .unwrap();
         assert_eq!(true, stop_started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn test_apply_config_hot_reloads_shutdown_drain_delay() {
+        let _lock = APPLY_CONFIG_TEST_LOCK.lock().await;
+        let _shutdown_lock =
+            crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
+        let _reset = GlobalTestReset;
+        crate::process::set_shutdown_drain_delay(None);
+
+        let base = test_pingap_config(
+            r#"
+[basic]
+log_level = "info"
+"#,
+        );
+        let manager = std::sync::Arc::new(
+            pingap_config::new_memory_config_manager("", None),
+        );
+        manager.set_current_config(base.clone());
+        assert_eq!(
+            std::time::Duration::ZERO,
+            crate::process::shutdown_drain_delay()
+        );
+
+        let mut with_delay = base.clone();
+        with_delay.basic.shutdown_drain_delay =
+            Some(std::time::Duration::from_secs(10));
+        assert_eq!(
+            Vec::<String>::new(),
+            super::preview_left_for_restart(&base, &with_delay)
+        );
+        let restart_requested = super::apply_config_without_restart(
+            manager.clone(),
+            &with_delay,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(false, restart_requested);
+        assert_eq!(
+            Some(std::time::Duration::from_secs(10)),
+            manager.get_current_config().basic.shutdown_drain_delay
+        );
+        assert_eq!(
+            std::time::Duration::from_secs(10),
+            crate::process::shutdown_drain_delay()
+        );
+
+        // Also in restart mode (`hot_reload_only = false`), changing
+        // `shutdown_drain_delay` applies in place with empty `left_for_restart`.
+        let mut shorter = with_delay.clone();
+        shorter.basic.shutdown_drain_delay =
+            Some(std::time::Duration::from_secs(3));
+        let restart_requested = super::apply_config_without_restart(
+            manager.clone(),
+            &shorter,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(false, restart_requested);
+        assert_eq!(
+            Vec::<String>::new(),
+            super::left_for_restart(
+                manager.get_current_config().as_ref(),
+                &shorter
+            )
+        );
+        assert_eq!(
+            std::time::Duration::from_secs(3),
+            crate::process::shutdown_drain_delay()
+        );
+
+        // Clearing back to `None` resets the drain delay to zero immediately.
+        let restart_requested =
+            super::apply_config_without_restart(manager.clone(), &base, false)
+                .await
+                .unwrap();
+        assert_eq!(false, restart_requested);
+        assert_eq!(
+            None,
+            manager.get_current_config().basic.shutdown_drain_delay
+        );
+        assert_eq!(
+            std::time::Duration::ZERO,
+            crate::process::shutdown_drain_delay()
+        );
+    }
+
+    #[test]
+    fn test_merge_certificates_ignores_remark_on_acme() {
+        let cert_with = |remark: Option<&str>, pem: &str| CertificateConf {
+            domains: Some("example.com".to_string()),
+            tls_cert: Some(pem.to_string()),
+            tls_key: Some(pem.to_string()),
+            acme: Some("lets_encrypt".to_string()),
+            remark: remark.map(str::to_string),
+            ..Default::default()
+        };
+        let current =
+            HashMap::from([("site".to_string(), cert_with(None, "running"))]);
+        let new = HashMap::from([(
+            "site".to_string(),
+            cert_with(Some("xxxx"), "as stored"),
+        )]);
+
+        for here in [NO_LISTENER, HERE] {
+            let changes = merge_certificates(&current, &new, here);
+            assert_eq!(Vec::<String>::new(), changes.left);
+            assert_eq!(Vec::<String>::new(), changes.handed);
+            assert_eq!(false, changes.changed);
+            assert_eq!(true, changes.kept.contains("site"));
+            assert_eq!(Some("xxxx".to_string()), changes.merged["site"].remark);
+            assert_eq!(
+                Some("running".to_string()),
+                changes.merged["site"].tls_cert
+            );
+            assert_eq!(
+                Some("running".to_string()),
+                changes.merged["site"].tls_key
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_apply_config_hot_reloads_server_and_acme_certificate_remark()
+    {
+        let _lock = APPLY_CONFIG_TEST_LOCK.lock().await;
+        let _shutdown_lock =
+            crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
+        let _reset = GlobalTestReset;
+        super::set_acme_here(true, false);
+
+        let (cert_1, key_1) = self_signed_pem("example.com");
+        let mut base = test_pingap_config(
+            r#"
+[basic]
+log_level = "info"
+
+[upstreams.api]
+addrs = ["127.0.0.1:9000"]
+
+[locations.api]
+upstream = "api"
+path = "/api"
+
+[servers.web]
+addr = "127.0.0.1:18181"
+locations = ["api"]
+"#,
+        );
+        base.certificates.insert(
+            "acme".to_string(),
+            CertificateConf {
+                domains: Some("example.com".to_string()),
+                acme: Some("lets_encrypt".to_string()),
+                tls_cert: Some(cert_1.clone()),
+                tls_key: Some(key_1.clone()),
+                ..Default::default()
+            },
+        );
+        let manager = std::sync::Arc::new(
+            pingap_config::new_memory_config_manager("", None),
+        );
+        manager.set_current_config(base.clone());
+
+        // 1. Adding remark to [servers.*] hot-reloads cleanly without restart.
+        let mut with_server_remark = base.clone();
+        if let Some(web) = with_server_remark.servers.get_mut("web") {
+            web.remark = Some("xxxx".to_string());
+        }
+        assert_eq!(
+            Vec::<String>::new(),
+            super::preview_left_for_restart(&base, &with_server_remark)
+        );
+        let restart_requested = super::apply_config_without_restart(
+            manager.clone(),
+            &with_server_remark,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(false, restart_requested);
+        assert_eq!(
+            Some("xxxx".to_string()),
+            manager.get_current_config().servers["web"].remark
+        );
+
+        // 2. Adding/changing certificate.remark on an ACME HTTP-01 cert (with
+        //    http_listener = false and orders = true) does not request a restart.
+        for note in ["cert-remark-1", "cert-remark-2"] {
+            let current_before = manager.get_current_config();
+            let mut next = current_before.as_ref().clone();
+            if let Some(cert) = next.certificates.get_mut("acme") {
+                cert.remark = Some(note.to_string());
+            }
+            assert_eq!(
+                Vec::<String>::new(),
+                super::preview_left_for_restart(current_before.as_ref(), &next)
+            );
+            let restart_requested = super::apply_config_without_restart(
+                manager.clone(),
+                &next,
+                false,
+            )
+            .await
+            .unwrap();
+            assert_eq!(false, restart_requested);
+            let updated = manager.get_current_config();
+            assert_eq!(
+                Some(note.to_string()),
+                updated.certificates["acme"].remark
+            );
+            assert_eq!(
+                Some(cert_1.clone()),
+                updated.certificates["acme"].tls_cert
+            );
+            assert_eq!(
+                Some(key_1.clone()),
+                updated.certificates["acme"].tls_key
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_apply_config_hot_reloads_server_and_stream_client_auth() {
+        let _lock = APPLY_CONFIG_TEST_LOCK.lock().await;
+        let _shutdown_lock =
+            crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
+        let _reset = GlobalTestReset;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (ca_pem, _) = self_signed_pem("ca.test");
+        let ca_path = dir.path().join("ca.pem");
+        std::fs::write(&ca_path, &ca_pem).unwrap();
+
+        let base = test_pingap_config(&format!(
+            r#"
+[upstreams.api]
+addrs = ["127.0.0.1:9000"]
+
+[locations.api]
+upstream = "api"
+path = "/api"
+
+[servers.web]
+addr = "127.0.0.1:18281"
+locations = ["api"]
+global_certificates = true
+tls_client_ca = "{}"
+tls_client_auth = "require"
+
+[servers.plain]
+addr = "127.0.0.1:18282"
+locations = ["api"]
+
+[streams.tls]
+addr = "127.0.0.1:19281"
+upstream = "api"
+global_certificates = true
+tls_client_ca = "{}"
+tls_client_auth = "require"
+"#,
+            ca_path.display(),
+            ca_path.display()
+        ));
+        let manager = std::sync::Arc::new(
+            pingap_config::new_memory_config_manager("", None),
+        );
+        manager.set_current_config(base.clone());
+
+        // 1. Changing tls_client_auth / tls_client_ca on global_certificates = true server+stream hot-reloads cleanly.
+        let (ca2_pem, _) = self_signed_pem("ca2.test");
+        let ca2_path = dir.path().join("ca2.pem");
+        std::fs::write(&ca2_path, &ca2_pem).unwrap();
+        let mut next = base.clone();
+        if let Some(web) = next.servers.get_mut("web") {
+            web.tls_client_ca = Some(ca2_path.to_string_lossy().into_owned());
+            web.tls_client_auth = Some("optional".to_string());
+        }
+        if let Some(tls_stream) = next.streams.get_mut("tls") {
+            tls_stream.tls_client_ca =
+                Some(ca2_path.to_string_lossy().into_owned());
+            tls_stream.tls_client_auth = Some("optional".to_string());
+        }
+        assert_eq!(
+            Vec::<String>::new(),
+            super::preview_left_for_restart(&base, &next)
+        );
+        let restart_requested =
+            super::apply_config_without_restart(manager.clone(), &next, false)
+                .await
+                .unwrap();
+        assert_eq!(false, restart_requested);
+        let updated = manager.get_current_config();
+        assert_eq!(
+            Some("optional".to_string()),
+            updated.servers["web"].tls_client_auth
+        );
+        assert_eq!(
+            Some("optional".to_string()),
+            updated.streams["tls"].tls_client_auth
+        );
+
+        // 2. Enabling global_certificates from false -> true still requires restart.
+        let mut flip_tls = updated.as_ref().clone();
+        if let Some(plain) = flip_tls.servers.get_mut("plain") {
+            plain.global_certificates = Some(true);
+            plain.tls_client_ca = Some(ca_path.to_string_lossy().into_owned());
+        }
+        let left = super::preview_left_for_restart(&updated, &flip_tls);
+        assert_eq!(false, left.is_empty());
+
+        // 3. Invalid tls_client_ca fails per-server runtime validation and
+        // rolls back `web` fields without disturbing the running config.
+        let mut bad = updated.as_ref().clone();
+        if let Some(web) = bad.servers.get_mut("web") {
+            web.tls_client_ca =
+                Some(dir.path().join("missing.pem").to_string_lossy().into());
+        }
+        let _ =
+            super::apply_config_without_restart(manager.clone(), &bad, false)
+                .await
+                .unwrap();
+        assert_eq!(
+            Some(ca2_path.to_string_lossy().into_owned()),
+            manager.get_current_config().servers["web"].tls_client_ca
+        );
+    }
+
+    #[cfg(feature = "tracing")]
+    #[tokio::test]
+    async fn test_apply_config_hot_reloads_otlp_exporter() {
+        let _lock = APPLY_CONFIG_TEST_LOCK.lock().await;
+        let _shutdown_lock =
+            crate::process::SHUTDOWN_STATE_TEST_LOCK.lock().await;
+        let _reset = GlobalTestReset;
+
+        let base = test_pingap_config(
+            r#"
+[upstreams.api]
+addrs = ["127.0.0.1:9000"]
+
+[locations.api]
+upstream = "api"
+path = "/api"
+
+[servers.web]
+addr = "127.0.0.1:18381"
+locations = ["api"]
+"#,
+        );
+        let manager = std::sync::Arc::new(
+            pingap_config::new_memory_config_manager("", None),
+        );
+        manager.set_current_config(base.clone());
+
+        let mut with_otel = base.clone();
+        with_otel.servers.get_mut("web").unwrap().otlp_exporter = Some(
+            "http://127.0.0.1:4318?protocol=http&sampler=always_on".to_string(),
+        );
+        assert_eq!(
+            Vec::<String>::new(),
+            super::preview_left_for_restart(&base, &with_otel)
+        );
+        let restart_requested = super::apply_config_without_restart(
+            manager.clone(),
+            &with_otel,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(false, restart_requested);
+        assert_eq!(
+            with_otel.servers["web"].otlp_exporter,
+            manager.get_current_config().servers["web"].otlp_exporter
+        );
+
+        let mut invalid = with_otel.clone();
+        invalid.servers.get_mut("web").unwrap().otlp_exporter =
+            Some("http://127.0.0.1:4317?sampler=bogus".to_string());
+        assert_eq!(
+            true,
+            super::apply_config_without_restart(
+                manager.clone(),
+                &invalid,
+                false
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(
+            with_otel.servers["web"].otlp_exporter,
+            manager.get_current_config().servers["web"].otlp_exporter
+        );
+
+        let mut cleared = with_otel.clone();
+        cleared.servers.get_mut("web").unwrap().otlp_exporter = None;
+        assert_eq!(
+            Vec::<String>::new(),
+            super::preview_left_for_restart(&with_otel, &cleared)
+        );
+        let restart_requested = super::apply_config_without_restart(
+            manager.clone(),
+            &cleared,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(false, restart_requested);
+        assert_eq!(
+            None,
+            manager.get_current_config().servers["web"].otlp_exporter
+        );
     }
 }

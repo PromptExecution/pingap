@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::storage::{History, Storage, StorageLock};
+use crate::storage::{History, Storage, StorageLock, StoredEntry};
 use crate::{Error, EventObserver, Observer};
 use async_trait::async_trait;
 use etcd_client::{
@@ -354,7 +354,17 @@ impl EtcdStorage {
         let Some(latest) = latest else {
             return Ok(());
         };
+        self.save_history_kv(key, &latest).await
+    }
 
+    async fn save_history_kv(
+        &self,
+        key: &str,
+        latest: &KeyValue,
+    ) -> Result<()> {
+        if !self.enable_history {
+            return Ok(());
+        }
         let name = format!("{}-{}", latest.mod_revision(), now_sec());
 
         let history_key = path_join(&self.get_history_path(key), &name);
@@ -532,6 +542,108 @@ impl Storage for EtcdStorage {
         })
         .await?;
         Ok(())
+    }
+
+    async fn fetch_entry(&self, key: &str) -> Result<StoredEntry> {
+        if key.ends_with(".toml") {
+            return match self.fetch_latest(key).await? {
+                Some(kv) => Ok(StoredEntry {
+                    value: Some(
+                        String::from_utf8_lossy(kv.value()).into_owned(),
+                    ),
+                    revision: Some(kv.mod_revision().max(0) as u64),
+                }),
+                None => Ok(StoredEntry {
+                    value: None,
+                    revision: Some(0),
+                }),
+            };
+        }
+        let data = self.fetch(key).await?;
+        Ok(StoredEntry {
+            value: (!data.is_empty()).then_some(data),
+            revision: None,
+        })
+    }
+
+    async fn save_if_revision(
+        &self,
+        key: &str,
+        value: &str,
+        expected_revision: Option<u64>,
+    ) -> Result<bool> {
+        let Some(rev) = expected_revision else {
+            self.save(key, value).await?;
+            return Ok(true);
+        };
+        let full_key = self.get_path(key);
+        let compare = if rev == 0 {
+            Compare::create_revision(full_key.as_bytes(), CompareOp::Equal, 0)
+        } else {
+            Compare::mod_revision(
+                full_key.as_bytes(),
+                CompareOp::Equal,
+                i64::try_from(rev).unwrap_or(i64::MAX),
+            )
+        };
+        let put_opts = (self.enable_history && rev > 0)
+            .then(|| PutOptions::new().with_prev_key());
+        let resp = self
+            .with_kv(|mut kv| {
+                let txn =
+                    Txn::new().when([compare.clone()]).and_then([TxnOp::put(
+                        full_key.as_bytes(),
+                        value.as_bytes(),
+                        put_opts.clone(),
+                    )]);
+                async move { kv.txn(txn).await }
+            })
+            .await?;
+        if !resp.succeeded() {
+            return Ok(false);
+        }
+        if self.enable_history
+            && rev > 0
+            && let Some(etcd_client::TxnOpResponse::Put(put_resp)) =
+                resp.op_responses().into_iter().next()
+            && let Some(prev_kv) = put_resp.prev_key()
+        {
+            self.save_history_kv(key, prev_kv).await?;
+        }
+        Ok(true)
+    }
+
+    async fn delete_if_revision(
+        &self,
+        key: &str,
+        expected_revision: Option<u64>,
+    ) -> Result<bool> {
+        let Some(rev) = expected_revision else {
+            self.delete(key).await?;
+            return Ok(true);
+        };
+        let full_key = self.get_path(key);
+        let resp = self
+            .with_kv(|mut kv| {
+                let txn = if rev == 0 {
+                    Txn::new().when([Compare::create_revision(
+                        full_key.as_bytes(),
+                        CompareOp::Equal,
+                        0,
+                    )])
+                } else {
+                    Txn::new()
+                        .when([Compare::mod_revision(
+                            full_key.as_bytes(),
+                            CompareOp::Equal,
+                            i64::try_from(rev).unwrap_or(i64::MAX),
+                        )])
+                        .and_then([TxnOp::delete(full_key.as_bytes(), None)])
+                };
+                async move { kv.txn(txn).await }
+            })
+            .await?;
+        Ok(resp.succeeded())
     }
 
     async fn delete(&self, key: &str) -> Result<()> {
@@ -1103,5 +1215,77 @@ mod tests {
         assert_eq!("", subscriber.fetch("").await.unwrap());
 
         remove_all(&publisher, &publisher.event_path).await;
+    }
+
+    #[tokio::test]
+    async fn test_try_acquire_lock_contention_release_and_expiry() {
+        let name = format!("lock-{}", nanoid::nanoid!(12));
+        let node_a = local(&name, "timeout=2s");
+        let node_b = local(&name, "timeout=2s");
+
+        // Acquire succeeds and stays isolated under `<path>-locks`.
+        let lock_a = node_a
+            .try_acquire_lock("renew/example.com", Duration::from_secs(10))
+            .await
+            .unwrap()
+            .expect("node_a should acquire uncontested lock");
+        assert_eq!("", node_a.fetch("").await.unwrap());
+        let lock_entries = node_a
+            .fetch_prefix(&as_prefix(&node_a.lock_path))
+            .await
+            .unwrap();
+        assert_eq!(1, lock_entries.len());
+
+        // Concurrent second acquire on the same lock name returns Ok(None).
+        let contested = node_b
+            .try_acquire_lock("renew/example.com", Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert_eq!(true, contested.is_none());
+
+        // Distinct lock name can still be acquired concurrently.
+        let other = node_b
+            .try_acquire_lock("renew/other.com", Duration::from_secs(10))
+            .await
+            .unwrap()
+            .expect("distinct lock key should be acquirable");
+        other.release().await;
+
+        // Explicit release allows immediate re-acquire.
+        lock_a.release().await;
+        let lock_b = node_b
+            .try_acquire_lock("renew/example.com", Duration::from_secs(10))
+            .await
+            .unwrap()
+            .expect("node_b should acquire released lock immediately");
+
+        // Dropping without `release()` stops keep-alive without revoking the
+        // lease immediately; once the short TTL expires in etcd, node_a can
+        // take over without an explicit release.
+        drop(lock_b);
+        let before_expiry = node_a
+            .try_acquire_lock("renew/example.com", Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(true, before_expiry.is_none());
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let mut takeover = None;
+        while tokio::time::Instant::now() < deadline {
+            if let Some(lock) = node_a
+                .try_acquire_lock("renew/example.com", Duration::from_secs(2))
+                .await
+                .unwrap()
+            {
+                takeover = Some(lock);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        let takeover =
+            takeover.expect("node_a should take over lock after lease expiry");
+        takeover.release().await;
+
+        remove_all(&node_a, &node_a.lock_path).await;
     }
 }

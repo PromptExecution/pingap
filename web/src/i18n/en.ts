@@ -141,6 +141,24 @@ export default {
     restartItemsLabel: "Changes requiring restart",
     previewFail: "Dry-Run Preview Fail",
   },
+  conflictDialog: {
+    title: "Configuration Conflict Detected",
+    description:
+      "The stored entry ({{target}}) was modified by another session since you opened it.",
+    expectedDigest: "Expected Digest",
+    currentDigest: "Current Digest",
+    absent: "Absent (new)",
+    deleted: "Deleted",
+    latestStored: "Latest Stored Config",
+    yourChanges: "Your Pending Changes",
+    deletedNotice: "This entry was deleted on the server.",
+    reloadLatest: "Reload Latest",
+    forceOverwrite: "Force Overwrite",
+    forceRemove: "Force Remove",
+    reloadedToast: "Reloaded latest configuration from storage",
+    historyConflictToast:
+      "The entry changed concurrently; reloaded the latest version before restoring.",
+  },
   quickSite: {
     trigger: "Quick Site",
     title: "Quick Site Wizard",
@@ -530,6 +548,11 @@ export default {
       "Input graceful shutdown timeout(e.g. 10s)",
     gracefulShutdownTimeoutTips:
       "Max time to drain in-flight requests during graceful shutdown.",
+    shutdownDrainDelay: "Shutdown Drain Delay",
+    shutdownDrainDelayPlaceholder:
+      "Input pre-drain delay on SIGTERM(e.g. 10s)",
+    shutdownDrainDelayTips:
+      "Optional delay after SIGTERM before closing listeners. While waiting, /health answers 503 with draining: true so load balancers can pull the instance out of rotation. Leave empty to close listeners immediately.",
     autoRestartCheckInterval: "Auto Restart Check Interval",
     autoRestartCheckIntervalPlaceholder:
       "Input auto restart check interval(e.g. 30s)",
@@ -726,7 +749,7 @@ export default {
     tlsClientCaPlaceholder:
       "Input the CA that clients' certificates are verified against (PEM, base64 or a PEM file path)",
     tlsClientCaTips:
-      "With a CA here the server asks every client for a certificate (mutual TLS). Needs Using Global Certificates. $tls_client_subject, $tls_client_fingerprint, $tls_client_serial and $tls_client_verified say what the certificate is.",
+      "With a CA here the server asks every client for a certificate (mutual TLS). Needs Using Global Certificates. Hot-reloads in place (including on-disk file updates). $tls_client_subject, $tls_client_fingerprint, $tls_client_serial and $tls_client_verified say what the certificate is.",
     tlsClientAuth: "Client Certificate",
     tlsClientAuthTips:
       "Require (the default with a client CA) ends the handshake of a client without a certificate; optional lets it in. A certificate that does not verify is refused in both.",
@@ -734,7 +757,7 @@ export default {
     tlsClientCrlPlaceholder:
       "Input X.509 CRL(s) to reject revoked client certificates (PEM, base64 or a PEM file path)",
     tlsClientCrlTips:
-      "Revocation list(s) checked during mTLS verification on both OpenSSL and rustls builds. Needs Client CA.",
+      "Revocation list(s) checked during mTLS verification on both OpenSSL and rustls builds. Needs Client CA. Hot-reloads in place (including on-disk file updates).",
     tlsSettingsRustlsTips:
       "Not supported by this rustls build: TLS is fixed to 1.2/1.3 with rustls default cipher suites. Remove the value or use an openssl build.",
     tcpFastOpen: "Tcp Fast Open",
@@ -813,7 +836,7 @@ export default {
     tlsClientCaPlaceholder:
       "Input the CA that clients' certificates are verified against (PEM, base64 or a PEM file path)",
     tlsClientCaTips:
-      "Ask every client for a certificate during stream TLS handshake (mutual TLS). Needs Terminate TLS enabled.",
+      "Ask every client for a certificate during stream TLS handshake (mutual TLS). Needs Terminate TLS enabled. Hot-reloads in place (including on-disk file updates).",
     tlsClientAuth: "Client Certificate",
     tlsClientAuthTips:
       "Require (the default with a client CA) ends the handshake of a client without a certificate; optional lets it in. Invalid certificates are refused in both.",
@@ -821,7 +844,7 @@ export default {
     tlsClientCrlPlaceholder:
       "Input X.509 CRL(s) to reject revoked client certificates (PEM, base64 or a PEM file path)",
     tlsClientCrlTips:
-      "Revocation list(s) checked during stream mTLS verification on both OpenSSL and rustls builds. Needs Client CA.",
+      "Revocation list(s) checked during stream mTLS verification on both OpenSSL and rustls builds. Needs Client CA. Hot-reloads in place (including on-disk file updates).",
     connectTimeout: "Connect Timeout",
     connectTimeoutPlaceholder:
       "Override upstream TCP connect timeout (e.g. 5s)",
@@ -896,6 +919,10 @@ export default {
       "Where a request goes when the upstream has no backend for it (none healthy, circuits open), or could not be connected to and no retry is left. Never for a response the upstream sent.",
     rewrite: "Path Rewrite",
     rewritePlaceholder: "Input the rewrite for path(e.g. ^/api/ /)",
+    matchMethods: "Match Methods",
+    matchMethodsPlaceholder: "Input HTTP method (e.g. GET or HEAD)",
+    matchMethodsTips:
+      "Optional HTTP methods matched case-insensitively (e.g. GET, HEAD, PURGE). Requests using other methods fall through to lower-priority locations; equal-weight locations with more active predicates match first.",
     matchHeaders: "Match Headers",
     matchHeadersPlaceholder: "Input header condition(e.g. X-Env:prod or X-Env)",
     matchQuery: "Match Query",
@@ -1034,6 +1061,9 @@ export default {
     h2ConnectionWindowSize: "H2 Connection Window Size",
     h2ConnectionWindowSizePlaceholder:
       "Input the HTTP/2 connection-level flow-control window, e.g. 8mib",
+    h2PingInterval: "H2 Ping Interval",
+    h2PingIntervalPlaceholder:
+      "Input HTTP/2 PING keep-alive interval for H2/H2H1 upstreams, e.g. 15s",
     sni: "Sni",
     sniPlaceholder:
       "Input server name indication (e.g. api.example.com or $host)",
@@ -1051,6 +1081,11 @@ export default {
     backendStatsInterval: "Backend Stats Interval",
     backendStatsIntervalPlaceholder:
       "Input the backend stats interval(e.g. 60s)",
+    backendSlowThreshold: "Slow Outlier Threshold",
+    backendSlowThresholdPlaceholder:
+      "Input upstream header latency threshold (e.g. 500ms)",
+    backendSlowThresholdTips:
+      "Responses whose upstream response headers exceed this wait time count as failures toward circuit breaking without aborting the response or penalizing streaming bodies.",
     circuitBreakMaxConsecutiveFailures:
       "Circuit Break Max Consecutive Failures",
     circuitBreakMaxConsecutiveFailuresPlaceholder:
@@ -1095,6 +1130,7 @@ export default {
     empty: "No certificate configured yet",
     sectionBasic: "Basic",
     sectionPem: "PEM material",
+    sectionClientTls: "Client TLS (mTLS)",
     name: "Name",
     namePlaceholder: "Input the name of certificate",
     certificate: "Certificate",
@@ -1149,6 +1185,21 @@ export default {
       "Ask the OCSP responder the certificate names and send its answer along with the certificate, so clients do not have to ask the CA. Needs the issuer's certificate in the chain. Off by default.",
     dnsProviderTips:
       "Unset works the same as Manual: the TXT record is only logged and has to be added by hand.",
+    tlsClientCa: "Client CA",
+    tlsClientCaPlaceholder:
+      "Input the CA that clients' certificates are verified against for this certificate's SNI (PEM, base64 or a PEM file path)",
+    tlsClientCaTips:
+      "Overrides the listener's Client CA for this certificate's domains (OpenSSL only). On-disk file updates reload automatically without restarting.",
+    tlsClientAuth: "Client Certificate",
+    tlsClientAuthTips:
+      "Unset inherits the listener's client auth policy. require demands a client certificate; optional verifies if presented; none disables client certificate verification on an mTLS listener. ACME acme-tls/1 handshakes automatically skip client verification, and dual ECDSA/RSA certificates sharing a domain must use identical policies.",
+    tlsClientCrl: "Client Certificate CRL",
+    tlsClientCrlPlaceholder:
+      "Input X.509 CRL(s) to reject revoked client certificates (PEM, base64 or a PEM file path)",
+    tlsClientCrlTips:
+      "Revocation list(s) checked during mTLS verification for this certificate (requires Client CA on this entry). On-disk file updates reload automatically.",
+    tlsClientRustlsTips:
+      "Per-certificate mTLS settings require an openssl build and are rejected under tls-rustls. Clear this value or configure listener-level client auth on the server or stream.",
     remark: "Remark",
     issuer: "Issuer",
     validFrom: "Valid From",
@@ -1209,6 +1260,9 @@ export default {
     adminReadonlyTokens: "Read-only API Tokens",
     adminReadonlyTokensTips:
       "API tokens that can read and can not change anything or restart.",
+    adminEnableMcp: "Enable MCP Server",
+    adminEnableMcpTips:
+      "Expose an opt-in stateless MCP Streamable HTTP endpoint at <path>/api/mcp for inspecting and managing configuration. Admin plugins cannot be modified or deleted and server restarts are not exposed via MCP.",
     dirPath: "Directory",
     dirPathPlaceholder: "Input the path for static serve",
     dirIndex: "Index",
@@ -1845,7 +1899,7 @@ export default {
   diagnostics: {
     title: "Diagnostics",
     description:
-      "Simulate live route matching and inspect recent 5xx errors, dry-run matches, and reload failures.",
+      "Simulate live route matching and inspect recent 5xx errors, slow outlier responses, stream errors, dry-run matches, and reload failures.",
     tabRouteMatch: "Route Match Simulator",
     tabRecentEvents: "Recent Errors & Interceptions",
     simulatorTitle: "Simulate Incoming Request",

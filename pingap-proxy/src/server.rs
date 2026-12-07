@@ -31,8 +31,10 @@ use bytes::Bytes;
 use bytes::BytesMut;
 use http::StatusCode;
 use pingap_acme::{handle_lets_encrypt, is_http_challenge_path};
-use pingap_certificate::CertificateProvider;
-use pingap_certificate::{GlobalCertificate, TlsSettingParams};
+use pingap_certificate::{
+    CertificateProvider, ClientAuthPolicy, GlobalCertificate,
+    ListenerClientAuth, TlsSettingParams,
+};
 use pingap_config::ConfigManager;
 use pingap_core::BackgroundTask;
 #[cfg(feature = "tracing")]
@@ -155,6 +157,7 @@ struct KeepaliveReuse;
 struct KeepaliveReuseState {
     ja4: Option<Arc<pingap_core::Ja4Fingerprint>>,
     proxy_protocol_tlvs: Option<Arc<ProxyProtocolTlvs>>,
+    tls_client_auth_policy_id: u128,
 }
 
 /// Request counters for one [`Server`], isolated onto their own cache line
@@ -243,6 +246,9 @@ pub struct ServerRuntime {
     pub min_send_rate: Option<usize>,
     /// Maximum total time spent draining a downstream response
     pub total_drain_timeout: Option<Duration>,
+    /// Whether OpenTelemetry request tracing is active on this server
+    #[cfg(feature = "tracing")]
+    pub enabled_otel: bool,
 }
 
 fn parse_server_ip_rules(
@@ -299,6 +305,23 @@ impl ServerRuntime {
             },
             None => None,
         };
+        #[cfg(feature = "tracing")]
+        let enabled_otel = if let Some(otlp_exporter) = conf
+            .otlp_exporter
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            pingap_otel::validate_endpoint(otlp_exporter).map_err(
+                |message| Error::Common {
+                    category: "otel".to_string(),
+                    message,
+                },
+            )?;
+            true
+        } else {
+            false
+        };
         Ok(Self {
             log_parser,
             log_filter,
@@ -321,6 +344,8 @@ impl ServerRuntime {
             )?,
             min_send_rate: conf.min_send_rate,
             total_drain_timeout: conf.total_drain_timeout,
+            #[cfg(feature = "tracing")]
+            enabled_otel,
         })
     }
 }
@@ -328,6 +353,8 @@ impl ServerRuntime {
 struct ServerReloadEntry {
     runtime: Arc<ArcSwap<ServerRuntime>>,
     startup_sink_key: Option<String>,
+    global_certificates: bool,
+    tls: Arc<crate::ListenerTlsEntry>,
 }
 
 static SERVER_REGISTRY: LazyLock<
@@ -355,8 +382,28 @@ pub fn can_hot_reload_server_access_log(
         .is_some_and(|entry| entry.startup_sink_key == new_sink_key)
 }
 
-/// Validates and builds a new [`ServerRuntime`] from `conf`, swapping it onto
-/// the live registered server `name` if one is registered.
+fn compile_server_client_auth(
+    conf: &ServerConf,
+) -> Result<Option<ClientAuthPolicy>> {
+    if !conf.global_certificates {
+        return Ok(None);
+    }
+    ClientAuthPolicy::from_listener(
+        &conf.name,
+        conf.tls_client_ca.as_deref(),
+        conf.tls_client_auth_optional,
+        conf.tls_client_crl.as_deref(),
+    )
+    .map(Some)
+    .map_err(|e| Error::Common {
+        category: "tls".to_string(),
+        message: e.to_string(),
+    })
+}
+
+/// Validates and builds a new [`ServerRuntime`] (plus listener mTLS policy when
+/// `global_certificates` is enabled, and live `otlp_exporter` tracer provider
+/// on `tracing` builds) from `conf`, swapping them onto live server `name`.
 ///
 /// Returns `Ok(true)` when a registered server's runtime was swapped, and
 /// `Ok(false)` when no live server named `name` is currently registered.
@@ -365,21 +412,89 @@ pub fn try_reload_server_runtime(
     conf: &ServerConf,
 ) -> Result<bool> {
     let new_runtime = ServerRuntime::try_from_conf(conf)?;
+    let new_client_auth = compile_server_client_auth(conf)?;
     let new_sink_key = access_log_sink_key(conf.access_log.as_ref());
-    let registry = SERVER_REGISTRY.read();
-    let Some(entry) = registry.get(name) else {
-        return Ok(false);
+    let (runtime_handle, global_certificates, tls_handle) = {
+        let registry = SERVER_REGISTRY.read();
+        let Some(entry) = registry.get(name) else {
+            return Ok(false);
+        };
+        if new_sink_key.is_some() && new_sink_key != entry.startup_sink_key {
+            return Err(Error::Common {
+                category: "access_log".to_string(),
+                message: format!(
+                    "server({name}) access_log sink changed and requires restart"
+                ),
+            });
+        }
+        (
+            entry.runtime.clone(),
+            entry.global_certificates,
+            entry.tls.clone(),
+        )
     };
-    if new_sink_key.is_some() && new_sink_key != entry.startup_sink_key {
-        return Err(Error::Common {
-            category: "access_log".to_string(),
-            message: format!(
-                "server({name}) access_log sink changed and requires restart"
-            ),
-        });
+    #[cfg(feature = "tracing")]
+    pingap_otel::reload_server_tracer(name, conf.otlp_exporter.as_deref())
+        .map_err(|message| Error::Common {
+            category: "otel".to_string(),
+            message,
+        })?;
+    runtime_handle.store(Arc::new(new_runtime));
+    if let Some(policy) = new_client_auth
+        && global_certificates
+    {
+        let new_hash = pingap_config::listener_tls_files_hash(
+            Some(true),
+            conf.tls_client_ca.as_deref(),
+            conf.tls_client_crl.as_deref(),
+        );
+        tls_handle.store_policy(policy, new_hash);
     }
-    entry.runtime.store(Arc::new(new_runtime));
     Ok(true)
+}
+
+/// Reloads listener client authentication CAs/CRLs for live registered HTTP
+/// servers whose on-disk `tls_client_ca`/`tls_client_crl` file hashes changed.
+pub fn try_reload_server_tls_files(
+    servers: &std::collections::HashMap<String, pingap_config::ServerConf>,
+) -> (Vec<String>, Vec<String>) {
+    let mut updated = Vec::new();
+    let mut errors = Vec::new();
+    let mut names: Vec<&String> = servers.keys().collect();
+    names.sort();
+    for name in names {
+        let Some(conf) = servers.get(name) else {
+            continue;
+        };
+        if !conf.global_certificates.unwrap_or_default() {
+            continue;
+        }
+        let Some(entry_tls) = SERVER_REGISTRY
+            .read()
+            .get(name.as_str())
+            .filter(|e| e.global_certificates)
+            .map(|e| Arc::clone(&e.tls))
+        else {
+            continue;
+        };
+        let optional = conf
+            .tls_client_auth
+            .as_deref()
+            .is_some_and(|mode| mode.trim() == "optional");
+        let owner = format!("server({name})");
+        match entry_tls.reload_if_hash_changed(
+            &owner,
+            conf.tls_client_ca.as_deref(),
+            optional,
+            conf.tls_client_crl.as_deref(),
+            conf.tls_files_hash(),
+        ) {
+            Ok(true) => updated.push(name.clone()),
+            Ok(false) => {},
+            Err(err) => errors.push(err),
+        }
+    }
+    (updated, errors)
 }
 
 pub struct Server {
@@ -426,6 +541,9 @@ pub struct Server {
     /// PEM path or inline CRL checked against client certificates.
     tls_client_crl: Option<String>,
 
+    /// Live listener client authentication policy swapped on hot/file reload.
+    listener_client_auth: ListenerClientAuth,
+
     /// Whether HTTP/2 protocol is enabled
     enabled_h2: bool,
     /// Downstream HTTP/2 SETTINGS overrides, None = pingora's bounded defaults
@@ -468,10 +586,6 @@ pub struct Server {
     /// Prometheus metrics endpoint path or push gateway URL
     #[cfg(feature = "tracing")]
     prometheus_metrics: String,
-
-    /// Whether OpenTelemetry tracing is enabled
-    #[cfg(feature = "tracing")]
-    enabled_otel: bool,
 
     /// List of enabled modules (e.g. "grpc-web")
     modules: Option<Vec<String>>,
@@ -832,6 +946,11 @@ fn classify_proxy_error(e: &pingora::Error) -> (u16, bool) {
                 pingora::ErrorSource::Upstream => match e.etype() {
                     ConnectTimedout | ReadTimedout | WriteTimedout
                     | TLSHandshakeTimedout => (504, false),
+                    t if *t
+                        == pingora::protocols::http::v2::client::PING_TIMEDOUT =>
+                    {
+                        (504, false)
+                    },
                     _ => (502, false),
                 },
                 pingora::ErrorSource::Downstream => match e.etype() {
@@ -942,6 +1061,10 @@ impl Server {
             })?;
             Some(Arc::new(p))
         };
+        let listener_client_auth = match compile_server_client_auth(conf)? {
+            Some(policy) => ListenerClientAuth::new(policy),
+            None => ListenerClientAuth::disabled(),
+        };
         let s = Server {
             name: conf.name.clone(),
             admin: conf.admin,
@@ -956,6 +1079,7 @@ impl Server {
             tls_client_ca: conf.tls_client_ca.clone(),
             tls_client_auth_optional: conf.tls_client_auth_optional,
             tls_client_crl: conf.tls_client_crl.clone(),
+            listener_client_auth,
             threads: conf.threads,
             lets_encrypt_enabled: false,
             global_certificates: conf.global_certificates,
@@ -974,8 +1098,6 @@ impl Server {
             keepalive_request_limit: conf.keepalive_request_limit,
             tcp_socket_options,
             prometheus_push_mode: prometheus_metrics.contains("://"),
-            #[cfg(feature = "tracing")]
-            enabled_otel: conf.otlp_exporter.is_some(),
             #[cfg(feature = "tracing")]
             prometheus_metrics,
             #[cfg(feature = "tracing")]
@@ -1083,9 +1205,19 @@ impl Server {
         conf: Arc<configuration::ServerConf>,
     ) -> Result<ServerServices> {
         let name = self.name.clone();
+        let initial_files_hash = pingap_config::listener_tls_files_hash(
+            Some(self.global_certificates),
+            self.tls_client_ca.as_deref(),
+            self.tls_client_crl.as_deref(),
+        );
         let entry = ServerReloadEntry {
             runtime: self.runtime.clone(),
             startup_sink_key: self.startup_sink_key.clone(),
+            global_certificates: self.global_certificates,
+            tls: Arc::new(crate::ListenerTlsEntry::new(
+                self.listener_client_auth.clone(),
+                initial_files_hash,
+            )),
         };
         let services = self.build(conf, true)?;
         SERVER_REGISTRY.write().insert(name, entry);
@@ -1111,8 +1243,10 @@ impl Server {
         let mut dynamic_cert = None;
         // tls
         if self.global_certificates {
-            dynamic_cert =
-                Some(GlobalCertificate::new(self.certificate_provider.clone()));
+            dynamic_cert = Some(
+                GlobalCertificate::new(self.certificate_provider.clone())
+                    .with_listener_auth(self.listener_client_auth.clone()),
+            );
         }
 
         let is_tls = dynamic_cert.is_some();
@@ -1301,6 +1435,12 @@ impl Server {
                 ctx.conn.tls_version = digest_detail.tls_version;
                 ctx.conn.tls_server_name = digest_detail.tls_server_name;
                 ctx.conn.tls_client_cert = digest_detail.tls_client_cert;
+                if digest_detail.tls_client_auth_policy_id != 0
+                    || !ctx.conn.reused
+                {
+                    ctx.conn.tls_client_auth_policy_id =
+                        digest_detail.tls_client_auth_policy_id;
+                }
                 // The fingerprint was filed under this connection's socket
                 // digest before its handshake. On reused HTTP/1 TLS connections
                 // `on_connection_reuse` has already restored `ctx.conn.ja4`.
@@ -2213,6 +2353,37 @@ impl Server {
     }
 }
 
+fn build_request_recent_event(
+    kind: pingap_core::RecentEventKind,
+    server_name: &str,
+    session: &Session,
+    ctx: &Ctx,
+    status: Option<u16>,
+    category: Option<String>,
+    message: String,
+) -> pingap_core::RecentEvent {
+    let header = session.req_header();
+    let client_ip = ctx
+        .conn
+        .client_ip
+        .clone()
+        .or_else(|| ctx.conn.remote_addr.as_deref().map(str::to_string));
+    pingap_core::RecentEvent {
+        kind,
+        server: Some(server_name.to_string()),
+        location: (!ctx.upstream.location.is_empty())
+            .then(|| ctx.upstream.location.to_string()),
+        status,
+        method: Some(header.method.as_str().to_string()),
+        host: pingap_core::get_host(header).map(str::to_string),
+        uri: Some(header.uri.to_string()),
+        client_ip,
+        category,
+        message,
+        ..Default::default()
+    }
+}
+
 fn record_5xx_recent_event(
     server_name: &str,
     session: &Session,
@@ -2222,28 +2393,96 @@ fn record_5xx_recent_event(
     let Some(status) = ctx.state.status.filter(|s| s.as_u16() >= 500) else {
         return;
     };
-    let header = session.req_header();
-    let client_ip = ctx
-        .conn
-        .client_ip
-        .clone()
-        .or_else(|| ctx.conn.remote_addr.as_deref().map(str::to_string));
     let message = e
         .map(|err| err.to_string())
         .unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
-    pingap_core::record_recent_event(pingap_core::RecentEvent {
-        kind: pingap_core::RecentEventKind::Status5xx,
-        server: Some(server_name.to_string()),
-        location: (!ctx.upstream.location.is_empty())
-            .then(|| ctx.upstream.location.to_string()),
-        status: Some(status.as_u16()),
-        method: Some(header.method.as_str().to_string()),
-        host: pingap_core::get_host(header).map(str::to_string),
-        uri: Some(header.uri.to_string()),
-        client_ip,
+    pingap_core::record_recent_event(build_request_recent_event(
+        pingap_core::RecentEventKind::Status5xx,
+        server_name,
+        session,
+        ctx,
+        Some(status.as_u16()),
+        None,
         message,
-        ..Default::default()
-    });
+    ));
+}
+
+fn record_slow_recent_event(
+    server_name: &str,
+    session: &Session,
+    status: StatusCode,
+    header_latency: Option<Duration>,
+    ctx: &Ctx,
+) {
+    if ctx.state.admin || session.subrequest_ctx.is_some() {
+        return;
+    }
+    let Some(latency) = header_latency else {
+        return;
+    };
+    let Some(threshold) = ctx
+        .upstream
+        .upstream_instance
+        .as_ref()
+        .and_then(|upstream| upstream.slow_threshold())
+    else {
+        return;
+    };
+    if latency <= threshold {
+        return;
+    }
+    let category =
+        (!ctx.upstream.name.is_empty()).then(|| ctx.upstream.name.to_string());
+    let message = format!(
+        "upstream backend {} header latency {}ms exceeded threshold {}ms",
+        ctx.upstream.address,
+        latency.as_millis(),
+        threshold.as_millis(),
+    );
+    pingap_core::record_recent_event(build_request_recent_event(
+        pingap_core::RecentEventKind::Slow,
+        server_name,
+        session,
+        ctx,
+        Some(status.as_u16()),
+        category,
+        message,
+    ));
+}
+
+impl Server {
+    fn check_client_auth_coalescing(
+        &self,
+        session: &Session,
+        ctx: &Ctx,
+    ) -> pingora::Result<()> {
+        if ctx.conn.tls_version.is_none() {
+            return Ok(());
+        }
+        let listener_policy = self.listener_client_auth.load();
+        if ctx.conn.tls_client_auth_policy_id == 0
+            && listener_policy.policy_id() == 0
+            && !self.certificate_provider.has_client_auth_overrides()
+        {
+            return Ok(());
+        }
+        let host =
+            pingap_core::get_host(session.req_header()).unwrap_or_default();
+        let expected = pingap_certificate::resolve_host_client_auth(
+            self.certificate_provider.as_ref(),
+            &listener_policy,
+            (!host.is_empty()).then_some(host),
+        );
+        if expected.policy_id() != ctx.conn.tls_client_auth_policy_id
+            || (expected.is_require() && ctx.conn.tls_client_cert.is_none())
+        {
+            return Err(new_internal_error(
+                421,
+                "request host requires a different TLS client certificate policy",
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -2328,12 +2567,13 @@ impl ProxyHttp for Server {
             .as_downstream_mut()
             .set_pipelining_enabled(runtime.h1_pipelining);
         #[cfg(feature = "tracing")]
-        if self.enabled_otel {
+        if runtime.enabled_otel {
             initialize_telemetry(&self.name, session, ctx);
         }
         // RFC 9110 §15.5.20: before a location is chosen by `Host`, refuse
         // a request on a TLS connection whose `Host` would have chosen a
         // different certificate than the handshake's SNI did.
+        self.check_client_auth_coalescing(session, ctx)?;
         if runtime.strict_sni && ctx.conn.tls_version.is_some() {
             let host =
                 pingap_core::get_host(session.req_header()).unwrap_or_default();
@@ -2561,10 +2801,14 @@ impl ProxyHttp for Server {
         _session: &Session,
         ctx: &Self::CTX,
     ) -> Option<Box<dyn Any + Send + Sync>> {
-        if ctx.conn.ja4.is_some() || ctx.conn.proxy_protocol_tlvs.is_some() {
+        if ctx.conn.ja4.is_some()
+            || ctx.conn.proxy_protocol_tlvs.is_some()
+            || ctx.conn.tls_client_auth_policy_id != 0
+        {
             return Some(Box::new(KeepaliveReuseState {
                 ja4: ctx.conn.ja4.clone(),
                 proxy_protocol_tlvs: ctx.conn.proxy_protocol_tlvs.clone(),
+                tls_client_auth_policy_id: ctx.conn.tls_client_auth_policy_id,
             }));
         }
         Some(Box::new(KeepaliveReuse))
@@ -2584,6 +2828,8 @@ impl ProxyHttp for Server {
         if let Ok(state) = prev_ctx.downcast::<KeepaliveReuseState>() {
             ctx.conn.ja4 = state.ja4;
             ctx.conn.proxy_protocol_tlvs = state.proxy_protocol_tlvs;
+            ctx.conn.tls_client_auth_policy_id =
+                state.tls_client_auth_policy_id;
         }
     }
 
@@ -2686,6 +2932,7 @@ impl ProxyHttp for Server {
         );
         if e.retry() {
             ctx.upstream.status = None;
+            ctx.upstream.header_wait_started_at = None;
             if !connection_only {
                 remember_failed_backend(ctx);
             }
@@ -2769,6 +3016,12 @@ impl ProxyHttp for Server {
                 "the query of the request can not be sent to the upstream",
             ));
         }
+        ctx.upstream.header_wait_started_at = ctx
+            .upstream
+            .upstream_instance
+            .as_ref()
+            .is_some_and(|u| u.has_slow_threshold())
+            .then(Instant::now);
         Ok(())
     }
     /// Filters request body chunks before sending upstream.
@@ -2809,6 +3062,11 @@ impl ProxyHttp for Server {
         // keep. Not what comes after a 101, which is no body.
         if session.was_upgraded() {
             return Ok(());
+        }
+        if ctx.upstream.header_wait_started_at.is_some()
+            && ctx.upstream.status.is_none()
+        {
+            ctx.upstream.header_wait_started_at = Some(Instant::now());
         }
         if let Some(handlers) = ctx
             .features
@@ -3121,10 +3379,25 @@ impl ProxyHttp for Server {
         if is_interim_response(upstream_response.status) {
             return Ok(());
         }
+        let header_latency = ctx
+            .upstream
+            .header_wait_started_at
+            .take()
+            .map(|started_at| started_at.elapsed());
         if let Some(upstream_instance) = &ctx.upstream.upstream_instance {
-            upstream_instance
-                .on_response(&ctx.upstream.address, upstream_response.status);
+            upstream_instance.on_response_with_latency(
+                &ctx.upstream.address,
+                upstream_response.status,
+                header_latency,
+            );
         }
+        record_slow_recent_event(
+            &self.name,
+            session,
+            upstream_response.status,
+            header_latency,
+            ctx,
+        );
         ctx.upstream.status = Some(upstream_response.status);
 
         if should_retry_upstream_status(session, ctx, upstream_response.status)
@@ -6762,6 +7035,7 @@ addr = "127.0.0.1:6188"
             ReadTimedout,
             WriteTimedout,
             TLSHandshakeTimedout,
+            pingora::protocols::http::v2::client::PING_TIMEDOUT,
         ] {
             assert_eq!((504, false), classify_proxy_error(&up(timeout)));
         }
@@ -7165,6 +7439,8 @@ addr = "127.0.0.1:6188"
                 deny_ips: current.deny_ips.clone(),
                 min_send_rate: current.min_send_rate,
                 total_drain_timeout: current.total_drain_timeout,
+                #[cfg(feature = "tracing")]
+                enabled_otel: current.enabled_otel,
             };
             f(&mut next);
             self.runtime.store(Arc::new(next));
@@ -7332,13 +7608,30 @@ addr = "127.0.0.1:6188"
 
         let req = b"GET /vicanso/pingap HTTP/1.1\r\nHost: test\r\n\r\n";
 
+        // Limit of 0 clamps safely (saturating_sub(1) -> 0 reuses) and closes after the 1st request.
+        let mut zero_server = new_server_with(Some(Arc::new(PongProvider)));
+        zero_server.keepalive_request_limit = Some(0);
+        assert_eq!(
+            Some(0),
+            zero_server
+                .http_server_options(false)
+                .keepalive_request_limit
+        );
+        let (mut client, task) = spawn_with_limit(Some(0)).await;
+        client.write_all(req).await.unwrap();
+        let resp0 = read_one_response(&mut client).await.to_lowercase();
+        assert_eq!(true, resp0.starts_with("http/1.1 200 ok"));
+        assert_eq!(true, resp0.contains("connection: close"), "{resp0}");
+        let mut eof = [0u8; 8];
+        assert_eq!(0, client.read(&mut eof).await.unwrap());
+        task.await.unwrap();
+
         // Limit of 1 closes after the very first response.
         let (mut client, task) = spawn_with_limit(Some(1)).await;
         client.write_all(req).await.unwrap();
         let resp1 = read_one_response(&mut client).await.to_lowercase();
         assert_eq!(true, resp1.starts_with("http/1.1 200 ok"));
         assert_eq!(true, resp1.contains("connection: close"), "{resp1}");
-        let mut eof = [0u8; 8];
         assert_eq!(0, client.read(&mut eof).await.unwrap());
         task.await.unwrap();
 
@@ -7354,6 +7647,17 @@ addr = "127.0.0.1:6188"
         assert_eq!(true, resp2.starts_with("http/1.1 200 ok"));
         assert_eq!(true, resp2.contains("connection: close"), "{resp2}");
         assert_eq!(0, client.read(&mut eof).await.unwrap());
+        task.await.unwrap();
+
+        // Unset limit keeps alive across multiple requests.
+        let (mut client, task) = spawn_with_limit(None).await;
+        for _ in 0..2 {
+            client.write_all(req).await.unwrap();
+            let resp = read_one_response(&mut client).await.to_lowercase();
+            assert_eq!(true, resp.starts_with("http/1.1 200 ok"));
+            assert_eq!(false, resp.contains("connection: close"), "{resp}");
+        }
+        drop(client);
         task.await.unwrap();
     }
 
@@ -8369,6 +8673,184 @@ addr = "127.0.0.1:6188"
         assert_eq!(pingora::ErrorType::ConnectionClosed, *err.etype());
     }
 
+    #[cfg(unix)]
+    fn build_pp2_ssl_header(
+        src_ip: [u8; 4],
+        src_port: u16,
+        sub_tlvs: &[(u8, &[u8])],
+    ) -> Vec<u8> {
+        let mut ssl_payload = vec![0x01, 0x00, 0x00, 0x00, 0x00];
+        for (sub_type, val) in sub_tlvs {
+            ssl_payload.push(*sub_type);
+            ssl_payload.extend_from_slice(&(val.len() as u16).to_be_bytes());
+            ssl_payload.extend_from_slice(val);
+        }
+        let mut tlv = vec![pingap_core::PP2_TYPE_SSL];
+        tlv.extend_from_slice(&(ssl_payload.len() as u16).to_be_bytes());
+        tlv.extend_from_slice(&ssl_payload);
+
+        let mut payload = Vec::with_capacity(12 + tlv.len());
+        payload.extend_from_slice(&src_ip);
+        payload.extend_from_slice(&[198, 51, 100, 1]);
+        payload.extend_from_slice(&src_port.to_be_bytes());
+        payload.extend_from_slice(&443u16.to_be_bytes());
+        payload.extend_from_slice(&tlv);
+
+        let mut out = Vec::with_capacity(16 + payload.len());
+        out.extend_from_slice(b"\r\n\r\n\0\r\nQUIT\n");
+        out.push(0x21);
+        out.push(0x11);
+        out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        out.extend_from_slice(&payload);
+        out
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_server_proxy_protocol_ssl_sub_tlvs_end_to_end() {
+        use pingora::protocols::GetSocketDigest;
+        use std::os::unix::io::AsRawFd;
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::{TcpListener, TcpStream};
+
+        let toml = TEST_TOML
+            .replace("proxy_protocol = false", "proxy_protocol = true");
+        let mut server = new_server_from(&toml, None);
+        if server.proxy_protocol_tlvs.is_none() {
+            server.proxy_protocol_tlvs =
+                Some(Arc::new(ProxyProtocolTlvStore::default()));
+        }
+        let store = server.proxy_protocol_tlvs.clone().unwrap();
+
+        let pp2 = build_pp2_ssl_header(
+            [192, 0, 2, 50],
+            51234,
+            &[
+                (pingap_core::PP2_SUBTYPE_SSL_VERSION, b"TLSv1.3"),
+                (pingap_core::PP2_SUBTYPE_SSL_CN, b"mtls-client.example"),
+                (
+                    pingap_core::PP2_SUBTYPE_SSL_CIPHER,
+                    b"TLS_AES_256_GCM_SHA384",
+                ),
+            ],
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client.write_all(&pp2).await.unwrap();
+        client
+            .write_all(
+                b"GET /vicanso/pingap HTTP/1.1\r\nHost: github.com\r\nX-PP-TLS-Ver: TLSv1.0\r\nX-PP-TLS-CN: spoofed.invalid\r\nX-PP-TLS-Cipher: RC4\r\n\r\n",
+            )
+            .await
+            .unwrap();
+
+        let (sock, _) = listener.accept().await.unwrap();
+        let mut l4 = pingora::protocols::l4::stream::Stream::from(sock);
+        l4.set_socket_digest(pingora::protocols::SocketDigest::from_raw_fd(
+            l4.as_raw_fd(),
+        ));
+
+        let tlvs = crate::proxy_protocol::accept_with_tlvs(
+            &mut l4,
+            crate::proxy_protocol::TIMEOUTS,
+            |ip| ip.is_loopback(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let digest = l4.get_socket_digest().unwrap();
+        store.insert(&digest, tlvs);
+
+        let mut session = Session::new_h1(Box::new(l4));
+        session.read_request().await.unwrap();
+
+        let mut ctx = Ctx::default();
+        assert_eq!(
+            true,
+            server
+                .early_request_filter(&mut session, &mut ctx)
+                .await
+                .is_ok()
+        );
+        assert_eq!(Some("192.0.2.50"), ctx.conn.remote_addr.as_deref());
+
+        let location = Arc::new(
+            Location::new(
+                "pp-ssl-loc",
+                &pingap_config::LocationConf {
+                    proxy_set_headers: Some(vec![
+                        "x-pp-tls-ver:$proxy_protocol_tls_version".to_string(),
+                        "x-pp-tls-cn:$proxy_protocol_tls_cn".to_string(),
+                        "x-pp-tls-cipher:$proxy_protocol_tls_cipher"
+                            .to_string(),
+                    ]),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+        ctx.upstream.location_instance = Some(location.clone());
+
+        let mut upstream_req = session.req_header().clone();
+        server
+            .upstream_request_filter(&mut session, &mut upstream_req, &mut ctx)
+            .await
+            .unwrap();
+        assert_eq!(
+            "TLSv1.3",
+            upstream_req
+                .headers
+                .get("x-pp-tls-ver")
+                .unwrap()
+                .to_str()
+                .unwrap()
+        );
+        assert_eq!(
+            "mtls-client.example",
+            upstream_req
+                .headers
+                .get("x-pp-tls-cn")
+                .unwrap()
+                .to_str()
+                .unwrap()
+        );
+        assert_eq!(
+            "TLS_AES_256_GCM_SHA384",
+            upstream_req
+                .headers
+                .get("x-pp-tls-cipher")
+                .unwrap()
+                .to_str()
+                .unwrap()
+        );
+
+        let persisted =
+            server.persist_connection_context(&session, &ctx).unwrap();
+        let mut reused_ctx = Ctx::default();
+        server.on_connection_reuse(&mut session, &mut reused_ctx, persisted);
+        reused_ctx.upstream.location_instance = Some(location);
+        let mut upstream_req2 = session.req_header().clone();
+        server
+            .upstream_request_filter(
+                &mut session,
+                &mut upstream_req2,
+                &mut reused_ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            "mtls-client.example",
+            upstream_req2
+                .headers
+                .get("x-pp-tls-cn")
+                .unwrap()
+                .to_str()
+                .unwrap()
+        );
+    }
+
     #[tokio::test]
     async fn test_should_retry_upstream_status() {
         let toml = TEST_TOML.replace(
@@ -9021,5 +9503,851 @@ addr = "127.0.0.1:6188"
             Some(StatusCode::SERVICE_UNAVAILABLE),
             ctx_b.upstream.status
         );
+    }
+
+    fn make_test_ca_and_crl(
+        cn: &str,
+        crl_serial: u64,
+    ) -> (String, String, String, String) {
+        use pingap_certificate::rcgen;
+        let mut ca_params =
+            rcgen::CertificateParams::new(vec![cn.to_string()]).unwrap();
+        ca_params.is_ca =
+            rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::CrlSign,
+        ];
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let issuer =
+            rcgen::Issuer::from_ca_cert_pem(&ca_cert.pem(), &ca_key).unwrap();
+
+        let leaf_params =
+            rcgen::CertificateParams::new(vec![cn.to_string()]).unwrap();
+        let leaf_key = rcgen::KeyPair::generate().unwrap();
+        let leaf_cert = leaf_params.signed_by(&leaf_key, &issuer).unwrap();
+
+        let t1 = rcgen::date_time_ymd(2026, 1, 1);
+        let t2 = rcgen::date_time_ymd(2036, 1, 1);
+        let crl = rcgen::CertificateRevocationListParams {
+            this_update: t1,
+            next_update: t2,
+            crl_number: rcgen::SerialNumber::from(crl_serial),
+            issuing_distribution_point: None,
+            revoked_certs: vec![rcgen::RevokedCertParams {
+                serial_number: rcgen::SerialNumber::from(crl_serial),
+                revocation_time: t1,
+                reason_code: None,
+                invalidity_date: None,
+            }],
+            key_identifier_method: rcgen::KeyIdMethod::Sha256,
+        }
+        .signed_by(&issuer)
+        .unwrap();
+
+        (
+            ca_cert.pem(),
+            crl.pem().unwrap(),
+            leaf_cert.pem(),
+            leaf_key.serialize_pem(),
+        )
+    }
+
+    #[cfg(feature = "openssl")]
+    #[tokio::test]
+    async fn test_client_auth_per_sni_coalescing_421_guard() {
+        use pingap_certificate::parse_certificates;
+        use pingap_config::CertificateConf;
+        use pingap_core::TlsClientCert;
+
+        struct MapCerts(Arc<DynamicCertificates>);
+        impl CertificateProvider for MapCerts {
+            fn get(&self, sni: &str) -> Option<Arc<TlsCertificate>> {
+                self.get_pair(sni).first().cloned()
+            }
+            fn get_pair(
+                &self,
+                sni: &str,
+            ) -> pingap_certificate::CertificatePair {
+                pingap_certificate::lookup_certificates(&self.0, sni)
+            }
+            fn list(&self) -> Arc<DynamicCertificates> {
+                Arc::clone(&self.0)
+            }
+            fn store(&self, _data: DynamicCertificates) {}
+        }
+
+        let (ca_a, _, cert_a, key_a) = make_test_ca_and_crl("mtls-a.test", 1);
+        let (ca_b, _, cert_b, key_b) = make_test_ca_and_crl("mtls-b.test", 2);
+        let (_, _, cert_wild, key_wild) =
+            make_test_ca_and_crl("*.wild.test", 3);
+        let (_, _, cert_pub, key_pub) = make_test_ca_and_crl("public.test", 4);
+
+        let configs = HashMap::from([
+            (
+                "mtls-a".to_string(),
+                CertificateConf {
+                    domains: Some("mtls-a.test".to_string()),
+                    tls_cert: Some(cert_a),
+                    tls_key: Some(key_a),
+                    tls_client_ca: Some(ca_a.clone()),
+                    tls_client_auth: Some("require".to_string()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "mtls-b".to_string(),
+                CertificateConf {
+                    domains: Some("mtls-b.test".to_string()),
+                    tls_cert: Some(cert_b),
+                    tls_key: Some(key_b),
+                    tls_client_ca: Some(ca_b),
+                    tls_client_auth: Some("require".to_string()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "opt".to_string(),
+                CertificateConf {
+                    domains: Some("opt.test".to_string()),
+                    tls_cert: Some(cert_pub.clone()),
+                    tls_key: Some(key_pub.clone()),
+                    tls_client_ca: Some(ca_a.clone()),
+                    tls_client_auth: Some("optional".to_string()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "wild".to_string(),
+                CertificateConf {
+                    domains: Some("*.wild.test".to_string()),
+                    tls_cert: Some(cert_wild),
+                    tls_key: Some(key_wild),
+                    tls_client_ca: Some(ca_a),
+                    tls_client_auth: Some("require".to_string()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "public".to_string(),
+                CertificateConf {
+                    domains: Some("public.test".to_string()),
+                    tls_cert: Some(cert_pub.clone()),
+                    tls_key: Some(key_pub.clone()),
+                    tls_client_auth: Some("none".to_string()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "default".to_string(),
+                CertificateConf {
+                    is_default: Some(true),
+                    tls_cert: Some(cert_pub),
+                    tls_key: Some(key_pub),
+                    tls_client_auth: Some("none".to_string()),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        let (parsed, errors) = parse_certificates(&configs);
+        assert_eq!(true, errors.is_empty(), "{errors:?}");
+        let p_a = parsed["mtls-a.test"].client_auth_override_id().unwrap();
+        let p_opt = parsed["opt.test"].client_auth_override_id().unwrap();
+        let p_wild = parsed["*.wild.test"].client_auth_override_id().unwrap();
+        assert_eq!(p_a, p_wild);
+
+        let mut server = new_server();
+        server.certificate_provider = Arc::new(MapCerts(Arc::new(parsed)));
+        server.update_runtime_for_test(|rt| rt.strict_sni = false);
+
+        let dummy_client_cert = Some(Arc::new(TlsClientCert {
+            subject: "CN=cli".to_string(),
+            serial: "01".to_string(),
+            fingerprint: "abcd".to_string(),
+        }));
+
+        let run_req =
+            async |server: &Server,
+                   sni: Option<&str>,
+                   host: &str,
+                   policy_id: u128,
+                   client_cert: Option<Arc<TlsClientCert>>| {
+                let req = format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n");
+                let mock_io = Builder::new().read(req.as_bytes()).build();
+                let mut session = Session::new_h1(Box::new(mock_io));
+                session.read_request().await.unwrap();
+                let mut ctx = Ctx::default();
+                ctx.conn.tls_version = Some("TLSv1.3".into());
+                ctx.conn.tls_server_name = sni.map(Arc::from);
+                ctx.conn.tls_client_auth_policy_id = policy_id;
+                ctx.conn.tls_client_cert = client_cert;
+                server.early_request_filter(&mut session, &mut ctx).await
+            };
+
+        // 1. strict_sni = false: public (`0`) -> Host mtls-a.test (`require`) => 421.
+        let err = run_req(&server, Some("public.test"), "mtls-a.test", 0, None)
+            .await
+            .unwrap_err();
+        assert_eq!(pingora::ErrorType::HTTPStatus(421), *err.etype());
+
+        // 2. mtls-a.test (CA-A) -> Host mtls-b.test (CA-B) => 421.
+        let err = run_req(
+            &server,
+            Some("mtls-a.test"),
+            "mtls-b.test",
+            p_a,
+            dummy_client_cert.clone(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(pingora::ErrorType::HTTPStatus(421), *err.etype());
+
+        // 3. opt.test (`optional`, no client cert) -> Host mtls-a.test (`require`) => 421.
+        let err =
+            run_req(&server, Some("opt.test"), "mtls-a.test", p_opt, None)
+                .await
+                .unwrap_err();
+        assert_eq!(pingora::ErrorType::HTTPStatus(421), *err.etype());
+        // Even if policy_id matched somehow without a client cert, Require rejects.
+        let err = run_req(&server, Some("opt.test"), "mtls-a.test", p_a, None)
+            .await
+            .unwrap_err();
+        assert_eq!(pingora::ErrorType::HTTPStatus(421), *err.etype());
+
+        // 4. Omitted SNI (`None`, `"*"` policy `0`) -> Host mtls-a.test => 421.
+        let err = run_req(&server, None, "mtls-a.test", 0, None)
+            .await
+            .unwrap_err();
+        assert_eq!(pingora::ErrorType::HTTPStatus(421), *err.etype());
+
+        // 5. Same wildcard policy across coalesced hosts => allowed.
+        assert_eq!(
+            true,
+            run_req(
+                &server,
+                Some("a.wild.test"),
+                "b.wild.test:8443",
+                p_wild,
+                dummy_client_cert.clone(),
+            )
+            .await
+            .is_ok()
+        );
+        assert_eq!(
+            true,
+            run_req(&server, Some("public.test"), "public.test", 0, None)
+                .await
+                .is_ok()
+        );
+
+        // 6. Keepalive reuse carries `tls_client_auth_policy_id` onto request 2.
+        let req1 = "GET / HTTP/1.1\r\nHost: mtls-a.test\r\n\r\n";
+        let mut s1 = Session::new_h1(Box::new(
+            Builder::new().read(req1.as_bytes()).build(),
+        ));
+        s1.read_request().await.unwrap();
+        let mut ctx1 = Ctx::default();
+        ctx1.conn.tls_version = Some("TLSv1.3".into());
+        ctx1.conn.tls_client_auth_policy_id = p_a;
+        ctx1.conn.tls_client_cert = dummy_client_cert.clone();
+        let carried = server.persist_connection_context(&s1, &ctx1).unwrap();
+
+        let req2 = "GET / HTTP/1.1\r\nHost: mtls-b.test\r\n\r\n";
+        let mut s2 = Session::new_h1(Box::new(
+            Builder::new().read(req2.as_bytes()).build(),
+        ));
+        s2.read_request().await.unwrap();
+        let mut ctx2 = Ctx::default();
+        server.on_connection_reuse(&mut s2, &mut ctx2, carried);
+        assert_eq!(p_a, ctx2.conn.tls_client_auth_policy_id);
+        ctx2.conn.tls_version = Some("TLSv1.3".into());
+        ctx2.conn.tls_client_cert = dummy_client_cert;
+        let err = server
+            .early_request_filter(&mut s2, &mut ctx2)
+            .await
+            .unwrap_err();
+        assert_eq!(pingora::ErrorType::HTTPStatus(421), *err.etype());
+    }
+
+    #[tokio::test]
+    async fn test_listener_client_auth_reload_and_coalescing() {
+        struct Cleanup(&'static str);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                SERVER_REGISTRY.write().remove(self.0);
+            }
+        }
+        const SERVER_NAME: &str = "listener-mtls-live-test";
+        let _cleanup = Cleanup(SERVER_NAME);
+
+        let dir = tempfile::tempdir().unwrap();
+        let (ca_pem, crl1_pem, _, _) =
+            make_test_ca_and_crl("listener.test", 10);
+        let (_, crl2_pem, _, _) = make_test_ca_and_crl("listener.test", 11);
+        let ca_path = dir.path().join("ca.pem");
+        let crl_path = dir.path().join("crl.pem");
+        std::fs::write(&ca_path, &ca_pem).unwrap();
+        std::fs::write(&crl_path, &crl1_pem).unwrap();
+
+        let base_toml = format!(
+            r#"
+[upstreams.charts]
+addrs = ["127.0.0.1:5000"]
+
+[locations.lo]
+upstream = "charts"
+path = "/"
+
+[servers.{SERVER_NAME}]
+addr = "127.0.0.1:0"
+locations = ["lo"]
+global_certificates = true
+tls_client_ca = "{}"
+tls_client_crl = "{}"
+"#,
+            ca_path.display(),
+            crl_path.display()
+        );
+        let base_pingap_conf =
+            PingapConfig::new(base_toml.as_bytes(), false).unwrap();
+        let server_probe = new_server_from(&base_toml, None);
+        let mut live_conf =
+            parse_from_conf(base_pingap_conf.clone()).pop().unwrap();
+        let server_for_run = Server::new(
+            &live_conf,
+            AppContext {
+                logger: None,
+                config_manager: server_probe.config_manager.clone(),
+                server_locations_provider: server_probe
+                    .server_locations_provider
+                    .clone(),
+                location_provider: server_probe.location_provider.clone(),
+                upstream_provider: server_probe.upstream_provider.clone(),
+                plugin_provider: server_probe.plugin_provider.clone(),
+                certificate_provider: server_probe.certificate_provider.clone(),
+            },
+        )
+        .unwrap();
+        let _services = server_for_run
+            .run(Arc::new(configuration::ServerConf::default()))
+            .unwrap();
+
+        let mut server = server_probe;
+        server.listener_client_auth = SERVER_REGISTRY
+            .read()
+            .get(SERVER_NAME)
+            .unwrap()
+            .tls
+            .auth
+            .clone();
+        let p_initial = server.listener_client_auth.load().policy_id();
+        assert_ne!(0, p_initial);
+        assert_eq!(true, server.listener_client_auth.load().is_require());
+
+        // 1. Hot-reload runtime from `require` -> `optional`.
+        live_conf.tls_client_auth_optional = true;
+        assert_eq!(
+            true,
+            try_reload_server_runtime(SERVER_NAME, &live_conf).unwrap()
+        );
+        let p_opt = server.listener_client_auth.load().policy_id();
+        assert_ne!(p_initial, p_opt);
+        assert_eq!(false, server.listener_client_auth.load().is_require());
+
+        // Invalid CA refuses runtime reload without touching live policy.
+        let mut bad_conf = live_conf;
+        bad_conf.tls_client_ca =
+            Some(dir.path().join("missing-ca.pem").to_string_lossy().into());
+        assert_eq!(
+            true,
+            try_reload_server_runtime(SERVER_NAME, &bad_conf).is_err()
+        );
+        assert_eq!(p_opt, server.listener_client_auth.load().policy_id());
+
+        // 2. File-watch reload picks up CRL update on disk and retries cleanly on transient invalid PEM.
+        std::fs::write(&crl_path, "corrupt crl").unwrap();
+        let (updated, errors) =
+            try_reload_server_tls_files(&base_pingap_conf.servers);
+        assert_eq!(true, updated.is_empty());
+        assert_eq!(1, errors.len());
+        assert_eq!(p_opt, server.listener_client_auth.load().policy_id());
+
+        std::fs::write(&crl_path, &crl2_pem).unwrap();
+        let (updated, errors) =
+            try_reload_server_tls_files(&base_pingap_conf.servers);
+        assert_eq!(vec![SERVER_NAME.to_string()], updated);
+        assert_eq!(true, errors.is_empty());
+        let p_reloaded = server.listener_client_auth.load().policy_id();
+        assert_ne!(p_opt, p_reloaded);
+
+        // Unchanged second pass is a no-op.
+        let (updated, errors) =
+            try_reload_server_tls_files(&base_pingap_conf.servers);
+        assert_eq!(true, updated.is_empty());
+        assert_eq!(true, errors.is_empty());
+
+        // 3. Hot-reloaded listener policy enforces 421 even when `strict_sni = false`.
+        let req = "GET / HTTP/1.1\r\nHost: inherit.test\r\n\r\n";
+        let mut session = Session::new_h1(Box::new(
+            Builder::new().read(req.as_bytes()).build(),
+        ));
+        session.read_request().await.unwrap();
+        let mut ctx = Ctx::default();
+        ctx.conn.tls_version = Some("TLSv1.3".into());
+        ctx.conn.tls_client_auth_policy_id = 0;
+        let err = server
+            .early_request_filter(&mut session, &mut ctx)
+            .await
+            .unwrap_err();
+        assert_eq!(pingora::ErrorType::HTTPStatus(421), *err.etype());
+    }
+
+    #[tokio::test]
+    async fn test_slow_outlier_header_latency_ejection_end_to_end() {
+        use pingora::apps::ServerApp;
+        use pingora::protocols::GetSocketDigest;
+        use pingora::protocols::l4::stream::Stream as L4Stream;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn spawn_backend<F, Fut>(handler: F) -> String
+        where
+            F: Fn(tokio::net::TcpStream) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = ()> + Send,
+        {
+            let listener =
+                tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let handler = Arc::new(handler);
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let h = handler.clone();
+                    tokio::spawn(async move {
+                        h(stream).await;
+                    });
+                }
+            });
+            addr
+        }
+
+        async fn read_http_request_end(stream: &mut tokio::net::TcpStream) {
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 512];
+            let mut body_expected: Option<usize> = None;
+            let mut header_end = 0usize;
+            loop {
+                let n = stream.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if body_expected.is_none()
+                    && let Some(pos) =
+                        buf.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    header_end = pos + 4;
+                    let head = String::from_utf8_lossy(&buf[..pos]);
+                    let len = head
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    body_expected = Some(len);
+                }
+                if let Some(len) = body_expected
+                    && buf.len() >= header_end + len
+                {
+                    break;
+                }
+            }
+        }
+
+        async fn send_raw_and_read(
+            proxy_addr: std::net::SocketAddr,
+            raw_req: Vec<u8>,
+            slow_second_half: Option<Vec<u8>>,
+        ) -> String {
+            let mut client =
+                tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+            client.write_all(&raw_req).await.unwrap();
+            if let Some(rest) = slow_second_half {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                client.write_all(&rest).await.unwrap();
+            }
+            let mut out = Vec::new();
+            let mut tmp = [0u8; 1024];
+            loop {
+                let n = client.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                out.extend_from_slice(&tmp[..n]);
+            }
+            String::from_utf8_lossy(&out).into_owned()
+        }
+
+        // 1. Slow response headers (> 80ms) still serve full body to the client,
+        //    and trip the consecutive-failure breaker so subsequent requests
+        //    route only to the healthy peer.
+        let slow_header_hits = Arc::new(AtomicU64::new(0));
+        let slow_hits_clone = slow_header_hits.clone();
+        let slow_addr = spawn_backend(move |mut stream| {
+            let hits = slow_hits_clone.clone();
+            async move {
+                read_http_request_end(&mut stream).await;
+                hits.fetch_add(1, Ordering::Relaxed);
+                tokio::time::sleep(Duration::from_millis(130)).await;
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nslow-head",
+                    )
+                    .await;
+            }
+        })
+        .await;
+
+        let fast_addr = spawn_backend(move |mut stream| async move {
+            read_http_request_end(&mut stream).await;
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nfast-peer",
+                )
+                .await;
+        })
+        .await;
+
+        let toml_ejection = format!(
+            r#"
+[upstreams.pool]
+addrs = ["{slow_addr}", "{fast_addr}"]
+backend_slow_threshold = "80ms"
+circuit_break_max_consecutive_failures = 1
+circuit_break_open_duration = "30s"
+
+[locations.lo]
+upstream = "pool"
+path = "/"
+
+[servers.test]
+addr = "127.0.0.1:0"
+locations = ["lo"]
+"#,
+        );
+        let server = new_server_from(&toml_ejection, None);
+        let up = server.upstream_provider.get("pool").unwrap();
+        let conf = Arc::new(configuration::ServerConf::default());
+        let mut http_logic = http_proxy(&conf, server);
+        http_logic.server_options = Some(HttpServerOptions::default());
+        let app = Arc::new(http_logic);
+        let listener =
+            tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let proxy_task = tokio::spawn(async move {
+            while let Ok((accepted, _)) = listener.accept().await {
+                let app = app.clone();
+                let rx = rx.clone();
+                tokio::spawn(async move {
+                    let mut stream = L4Stream::from(accepted);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::io::AsRawFd;
+                        let fd = stream.as_raw_fd();
+                        stream.set_socket_digest(
+                            pingora::protocols::SocketDigest::from_raw_fd(fd),
+                        );
+                    }
+                    let _ = app.process_new(Box::new(stream), &rx).await;
+                });
+            }
+        });
+
+        let get_req =
+            b"GET /test HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"
+                .to_vec();
+        let mut saw_slow_ok = false;
+        let mut routed_to_fast_after_open = 0u32;
+        for _ in 0..5 {
+            let resp =
+                send_raw_and_read(proxy_addr, get_req.clone(), None).await;
+            assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+            if resp.ends_with("slow-head") {
+                saw_slow_ok = true;
+            } else if saw_slow_ok && resp.ends_with("fast-peer") {
+                routed_to_fast_after_open += 1;
+            }
+        }
+        assert!(
+            saw_slow_ok,
+            "slow backend response should still succeed for caller"
+        );
+        assert!(routed_to_fast_after_open >= 2);
+        assert_eq!(1, slow_header_hits.load(Ordering::Relaxed));
+        assert_eq!(Some(&1), up.stats().circuit_states.get(&slow_addr));
+        let slow_events = pingap_core::recent_events(
+            Some(pingap_core::RecentEventKind::Slow),
+            50,
+        );
+        assert!(
+            slow_events.iter().any(|ev| {
+                ev.category.as_deref() == Some("pool")
+                    && ev.status == Some(200)
+                    && ev.uri.as_deref() == Some("/test")
+                    && ev.message.contains(&slow_addr)
+                    && ev.message.contains("exceeded threshold 80ms")
+            }),
+            "expected Slow RecentEvent for {slow_addr}: {slow_events:?}"
+        );
+        proxy_task.abort();
+
+        // 2. Fast headers + slow streaming body, slow client upload, and
+        //    103 Early Hints + fast final 200 OK must NOT trip circuit breaker.
+        let stream_addr = spawn_backend(move |mut stream| async move {
+            read_http_request_end(&mut stream).await;
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\n",
+                )
+                .await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n6\r\nhello \r\n",
+                )
+                .await;
+            tokio::time::sleep(Duration::from_millis(130)).await;
+            let _ = stream.write_all(b"6\r\nstream\r\n0\r\n\r\n").await;
+        })
+        .await;
+
+        let toml_stream = format!(
+            r#"
+[upstreams.stream_up]
+addrs = ["{stream_addr}"]
+backend_slow_threshold = "80ms"
+circuit_break_max_consecutive_failures = 1
+circuit_break_open_duration = "30s"
+
+[locations.lo]
+upstream = "stream_up"
+path = "/"
+
+[servers.test]
+addr = "127.0.0.1:0"
+locations = ["lo"]
+"#,
+        );
+        let server2 = new_server_from(&toml_stream, None);
+        let up2 = server2.upstream_provider.get("stream_up").unwrap();
+        let mut http_logic2 = http_proxy(&conf, server2);
+        http_logic2.server_options = Some(HttpServerOptions::default());
+        let app2 = Arc::new(http_logic2);
+        let listener2 =
+            tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr2 = listener2.local_addr().unwrap();
+        let (_tx2, rx2) = tokio::sync::watch::channel(false);
+        let proxy_task2 = tokio::spawn(async move {
+            while let Ok((accepted, _)) = listener2.accept().await {
+                let app = app2.clone();
+                let rx = rx2.clone();
+                tokio::spawn(async move {
+                    let mut stream = L4Stream::from(accepted);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::io::AsRawFd;
+                        let fd = stream.as_raw_fd();
+                        stream.set_socket_digest(
+                            pingora::protocols::SocketDigest::from_raw_fd(fd),
+                        );
+                    }
+                    let _ = app.process_new(Box::new(stream), &rx).await;
+                });
+            }
+        });
+
+        // Streaming response with 103 Early Hints and 130ms body gap.
+        let resp_stream = send_raw_and_read(proxy_addr2, get_req, None).await;
+        assert!(resp_stream.contains("hello "), "{resp_stream}");
+        assert!(resp_stream.contains("stream"), "{resp_stream}");
+        assert_ne!(Some(&1), up2.stats().circuit_states.get(&stream_addr));
+        assert_eq!(
+            1,
+            up2.stats()
+                .backend_stats
+                .get(&stream_addr)
+                .unwrap()
+                .total_requests
+        );
+        assert_eq!(
+            0.0,
+            up2.stats()
+                .backend_stats
+                .get(&stream_addr)
+                .unwrap()
+                .failure_rate_percent
+        );
+
+        // Slow client upload (120ms pause before second chunk of POST body).
+        let post_head = b"POST /upload HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\nConnection: close\r\n\r\nhello".to_vec();
+        let post_tail = b"world".to_vec();
+        let resp_post =
+            send_raw_and_read(proxy_addr2, post_head, Some(post_tail)).await;
+        assert!(resp_post.contains("hello "), "{resp_post}");
+        assert_ne!(Some(&1), up2.stats().circuit_states.get(&stream_addr));
+        assert_eq!(
+            2,
+            up2.stats()
+                .backend_stats
+                .get(&stream_addr)
+                .unwrap()
+                .total_requests
+        );
+        assert_eq!(
+            0.0,
+            up2.stats()
+                .backend_stats
+                .get(&stream_addr)
+                .unwrap()
+                .failure_rate_percent
+        );
+        let stream_up_slow_events: Vec<_> = pingap_core::recent_events(
+            Some(pingap_core::RecentEventKind::Slow),
+            50,
+        )
+        .into_iter()
+        .filter(|ev| ev.category.as_deref() == Some("stream_up"))
+        .collect();
+        assert!(
+            stream_up_slow_events.is_empty(),
+            "streaming body / slow client upload must not emit Slow events: {stream_up_slow_events:?}"
+        );
+        proxy_task2.abort();
+    }
+
+    #[cfg(feature = "tracing")]
+    #[tokio::test]
+    async fn test_server_otlp_exporter_hot_reload() {
+        struct Cleanup(&'static str);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                SERVER_REGISTRY.write().remove(self.0);
+                let _ = pingap_otel::remove_server_tracer(self.0);
+            }
+        }
+        const SERVER_NAME: &str = "otlp-live-reload-test";
+        let _cleanup = Cleanup(SERVER_NAME);
+
+        let base_toml = format!(
+            r#"
+[upstreams.charts]
+addrs = ["127.0.0.1:5000"]
+
+[locations.lo]
+upstream = "charts"
+path = "/"
+
+[servers.{SERVER_NAME}]
+addr = "127.0.0.1:0"
+locations = ["lo"]
+"#
+        );
+        let base_pingap_conf =
+            PingapConfig::new(base_toml.as_bytes(), false).unwrap();
+        let server_probe = new_server_from(&base_toml, None);
+        let mut live_conf =
+            parse_from_conf(base_pingap_conf.clone()).pop().unwrap();
+        let server_for_run = Server::new(
+            &live_conf,
+            AppContext {
+                logger: None,
+                config_manager: server_probe.config_manager.clone(),
+                server_locations_provider: server_probe
+                    .server_locations_provider
+                    .clone(),
+                location_provider: server_probe.location_provider.clone(),
+                upstream_provider: server_probe.upstream_provider.clone(),
+                plugin_provider: server_probe.plugin_provider.clone(),
+                certificate_provider: server_probe.certificate_provider.clone(),
+            },
+        )
+        .unwrap();
+        let _services = server_for_run
+            .run(Arc::new(configuration::ServerConf::default()))
+            .unwrap();
+
+        let mut server = server_probe;
+        server.name = SERVER_NAME.to_string();
+        server.runtime = SERVER_REGISTRY
+            .read()
+            .get(SERVER_NAME)
+            .unwrap()
+            .runtime
+            .clone();
+        assert_eq!(false, server.runtime.load().enabled_otel);
+        assert!(pingap_otel::new_http_proxy_tracer(SERVER_NAME).is_none());
+
+        // 1. Enable otlp_exporter live: runtime flips enabled_otel and initializes span tracer.
+        live_conf.otlp_exporter = Some(
+            "http://127.0.0.1:4318?protocol=http&sampler=always_on".to_string(),
+        );
+        assert_eq!(
+            true,
+            try_reload_server_runtime(SERVER_NAME, &live_conf).unwrap()
+        );
+        assert_eq!(true, server.runtime.load().enabled_otel);
+        assert!(pingap_otel::new_http_proxy_tracer(SERVER_NAME).is_some());
+
+        let req = "GET /vicanso/pingap HTTP/1.1\r\nHost: github.com\r\n\r\n";
+        let mut session = Session::new_h1(Box::new(
+            Builder::new().read(req.as_bytes()).build(),
+        ));
+        session.read_request().await.unwrap();
+        let mut ctx = Ctx::default();
+        server
+            .early_request_filter(&mut session, &mut ctx)
+            .await
+            .unwrap();
+        assert_eq!(
+            true,
+            ctx.features
+                .as_ref()
+                .and_then(|f| f.otel_tracer.as_ref())
+                .is_some()
+        );
+
+        // 2. Invalid otlp_exporter query fails without disturbing live tracing.
+        live_conf.otlp_exporter =
+            Some("http://127.0.0.1:4317?sampler=bogus".to_string());
+        assert_eq!(
+            true,
+            try_reload_server_runtime(SERVER_NAME, &live_conf).is_err()
+        );
+        assert_eq!(true, server.runtime.load().enabled_otel);
+        assert!(pingap_otel::new_http_proxy_tracer(SERVER_NAME).is_some());
+
+        // 3. Update to a different protocol & sampler live.
+        live_conf.otlp_exporter = Some(
+            "http://127.0.0.1:4317?protocol=grpc&sampler=always_off"
+                .to_string(),
+        );
+        assert_eq!(
+            true,
+            try_reload_server_runtime(SERVER_NAME, &live_conf).unwrap()
+        );
+        assert_eq!(true, server.runtime.load().enabled_otel);
+        assert!(pingap_otel::new_http_proxy_tracer(SERVER_NAME).is_some());
+
+        // 4. Removing otlp_exporter disables tracing and retires provider.
+        live_conf.otlp_exporter = None;
+        assert_eq!(
+            true,
+            try_reload_server_runtime(SERVER_NAME, &live_conf).unwrap()
+        );
+        assert_eq!(false, server.runtime.load().enabled_otel);
+        assert!(pingap_otel::new_http_proxy_tracer(SERVER_NAME).is_none());
     }
 }

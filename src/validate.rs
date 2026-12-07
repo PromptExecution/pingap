@@ -27,7 +27,8 @@ use crate::plugin;
 use async_trait::async_trait;
 use pingap_certificate::{
     TlsCertificate, validate_certificates_tls_for_backend,
-    validate_servers_tls_for_backend, validate_streams_tls_for_backend,
+    validate_dual_certificate_client_auth, validate_servers_tls_for_backend,
+    validate_streams_tls_for_backend,
 };
 use pingap_config::{
     ConfigManager, MissingReference, PingapConfig, PingapTomlConfig, PluginConf,
@@ -476,6 +477,7 @@ pub fn validate_certificates(
         TlsCertificate::try_from(conf)
             .map_err(|e| format!("certificate \"{name}\" is invalid: {e}"))?;
     }
+    validate_dual_certificate_client_auth(&config.certificates)?;
     Ok(())
 }
 
@@ -739,6 +741,11 @@ fn upstreams_circuit_breaker_without_stats(
         if has_circuit_breaker {
             found.push(format!(
                 "upstream.{name}: `enable_backend_stats = false` disables circuit breaking (`circuit_break_max_consecutive_failures` / `circuit_break_max_failure_percent` will have no effect)"
+            ));
+        }
+        if upstream.backend_slow_threshold.is_some() {
+            found.push(format!(
+                "upstream.{name}: `enable_backend_stats = false` disables slow outlier tracking (`backend_slow_threshold` will have no effect)"
             ));
         }
     }
@@ -1366,6 +1373,15 @@ circuit_break_max_consecutive_failures = 2
 addrs = ["127.0.0.1:8084"]
 enable_backend_stats = true
 circuit_break_max_failure_percent = 50
+
+[upstreams.disabled_slow_outlier]
+addrs = ["127.0.0.1:8085"]
+enable_backend_stats = false
+backend_slow_threshold = "500ms"
+
+[upstreams.auto_stats_slow_outlier]
+addrs = ["127.0.0.1:8086"]
+backend_slow_threshold = "500ms"
 "#,
         )
         .to_pingap_config(false)
@@ -1375,6 +1391,7 @@ circuit_break_max_failure_percent = 50
             vec![
                 "upstream.disabled_consecutive: `enable_backend_stats = false` disables circuit breaking (`circuit_break_max_consecutive_failures` / `circuit_break_max_failure_percent` will have no effect)".to_string(),
                 "upstream.disabled_percent: `enable_backend_stats = false` disables circuit breaking (`circuit_break_max_consecutive_failures` / `circuit_break_max_failure_percent` will have no effect)".to_string(),
+                "upstream.disabled_slow_outlier: `enable_backend_stats = false` disables slow outlier tracking (`backend_slow_threshold` will have no effect)".to_string(),
             ],
             warnings
         );

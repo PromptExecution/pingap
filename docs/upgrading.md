@@ -5,9 +5,286 @@ keeps its configuration. New features are in the
 [changelog](https://github.com/vicanso/pingap/blob/main/CHANGELOG.md); this
 page is about what can break or surprise.
 
-## After 0.16
+## After 0.16.2
 
 What is on `main` and in no release yet.
+
+### Upstreams, routing, and cache
+
+- **`max_h2_streams` defaults to `100` for HTTP/2 upstreams.** When `alpn`
+  is `H2` or `H2H1` and `max_h2_streams` is unset, Pingap now allows up to
+  `100` concurrent HTTP/2 streams per upstream connection instead of
+  pingora's default of `1`. Set `max_h2_streams = 1` explicitly if a backend
+  requires a single stream per connection.
+- **`backend_stats` is enabled automatically for circuit breakers and
+  Slow Outliers.** When `circuit_break_max_consecutive_failures`,
+  `circuit_break_max_failure_percent`, or `backend_slow_threshold` is
+  configured and `enable_backend_stats` is unset, backend stats collection
+  turns on automatically so circuit breaking and `Slow Outlier` tracking work
+  without a separate `enable_backend_stats = true`. Setting
+  `enable_backend_stats = false` explicitly still disables stats (and
+  therefore circuit breaking / slow outlier tracking) and emits a validation
+  warning at startup, `pingap -t`, and reload.
+- **Upstreams targeting port `443` without `sni` log a warning.** Pingap
+  only opens TLS to an upstream when `sni` is set; omitting `sni` sends
+  plain HTTP to `:443`. Startup, `pingap -t`, and reloads now warn once per
+  distinct set when an upstream `addrs` entry uses port `443` (`host:443`,
+  `ipv4:443`, or `[ipv6]:443`) without `sni`. It remains a warning under
+  `--strict`.
+- **New retry, slow-start, and cache controls are opt-in** (except
+  `cluster_purge`, which defaults to `true` when running against `etcd://`):
+  - `[locations.*]` adds `match_methods` (case-insensitive HTTP method
+    predicate list, falling through when unmatched), and server route sorting
+    now breaks equal-weight ties by active `match_*` predicate dimensions
+    (`match_methods`, `match_headers`, `match_query`, `match_cookies`) so
+    conditional routes precede unconditional routes sharing the same weight
+    regardless of `server.locations` order; set an explicit `weight` if manual
+    precedence is required. See [pingap-location](../pingap-location/README.md).
+  - `[locations.*]` adds `retry_status_codes` (comma-separated `400..=599`
+    codes) for idempotent cross-backend retries before response headers are
+    sent downstream (defaulting `max_retries` to `1` when unset while
+    `retry_status_codes` is configured; set `max_retries = 0` explicitly to
+    disable retries). Once an upstream responds, the request never falls back
+    to `fallback_upstream`. See [pingap-location](../pingap-location/README.md).
+  - `[upstreams.*]` adds `slow_start`, linearly ramping a backend's
+    effective weight from `10%` to `100%` over that duration after
+    health-check recovery, circuit-breaker closure, or post-startup
+    discovery (`round_robin`, `least_conn`, and new `sticky` sessions).
+    Unset keeps full weight immediately. See
+    [pingap-upstream](../pingap-upstream/README.md).
+  - `[upstreams.*]` adds `backend_slow_threshold` (`Slow Outlier` ejection when
+    upstream response-header latency exceeds the threshold, without aborting the
+    response or penalizing streaming bodies / slow client uploads) and
+    `h2_ping_interval` (periodic HTTP/2 `PING` keep-alive frames on `h2`/`h2h1`
+    upstream connections, classifying ping timeouts as `504`). See
+    [pingap-upstream](../pingap-upstream/README.md).
+  - The [`cache`](../pingap-plugin/docs/cache.md) plugin adds `use_stale`,
+    `stale_if_error`, `stale_while_revalidate`, `lock_age`, `lock_timeout`,
+    and `min_uses` (`1..=1000` requests before storing a URI). `PURGE` now
+    also supports path prefixes (`PURGE /prefix/*`) and response tag headers
+    (`Cache-Tag` / `X-Cache-Tag`), returning `204` with `x-purged-count`.
+    With `etcd://` storage, `cluster_purge` defaults to `true` and
+    broadcasts successful `PURGE` operations to peers (`cluster_purge =
+    false` keeps purges local to the receiving node).
+
+### Servers & Streams
+
+- **Native Layer 4 TCP and TLS proxy (`[streams.*]`) plus new server and
+  PROXY protocol options are opt-in.** Existing configurations behave
+  unchanged when unset:
+  - `[streams.*]` adds Layer 4 listeners isolated from the L7 HTTP proxy
+    for plain TCP forwarding (`upstream`), TLS SNI passthrough
+    (`sni_routes`, `sni_read_timeout`), and local TLS termination / mTLS
+    (`global_certificates`, `tls_cipher_list`, `tls_ciphersuites`,
+    `tls_min_version`, `tls_max_version`, `tls_client_ca`,
+    `tls_client_auth`, `tls_client_crl`), along with `access_log` (presets
+    `combined`/`common`/`short`/`tiny`/`json` and `{stream}`, `{tls_*}`,
+    `{pp_*}`, etc.), `proxy_protocol`, and `send_proxy_protocol` (`v1`/`v2`).
+    Under `tls-rustls`, stream `tls_cipher_list` / `tls_ciphersuites` /
+    `tls_min_version` / `tls_max_version` are rejected at config validation,
+    matching `[servers.*]`. See [pingap-proxy](../pingap-proxy/README.md).
+  - `[servers.*]` adds `tls_client_crl` (mTLS CRL verification across OpenSSL
+    and rustls), pre-TLS `allow_ips` / `deny_ips`, `min_send_rate`,
+    `total_drain_timeout`, and `keepalive_request_limit`.
+  - Inbound PROXY protocol v2 headers expose `$proxy_protocol_*` /
+    `$proxy_protocol_tlv_0x..` in header rules and `{:proxy_protocol_*}` in
+    access logs. Like `$tls_client_*`, when a `$proxy_protocol_*` variable is
+    set on a header and no matching TLV is present on the connection, the
+    header is written empty instead of forwarding a client-supplied value.
+
+### Reload, shutdown, and CLI
+
+- **More settings hot-reload in place** under `--autoreload` (and under
+  `--autorestart` without triggering a process restart):
+  - `[basic]`: `log_level` (reloads the tracing filter live, including on
+    etcd watch updates), `trusted_proxies`, `error_template`, and
+    `shutdown_drain_delay`.
+  - `[servers.*]`: `locations`, `strict_sni`, `enable_server_timing`,
+    `downstream_read_timeout`, `downstream_write_timeout`, `h1_pipelining`,
+    `allow_ips`, `deny_ips`, `min_send_rate`, `total_drain_timeout`,
+    `tls_client_ca` / `tls_client_auth` / `tls_client_crl` (when
+    `global_certificates = true`, including on-disk CA/CRL file rotation),
+    `otlp_exporter` (on `tracing` builds, swapping the per-server OTLP tracer
+    and flushing any retiring `SdkTracerProvider` on a background OS thread),
+    `remark`, and sink-compatible `access_log` changes.
+  - `[streams.*]`: `upstream`, `sni_routes`, `proxy_protocol`,
+    `send_proxy_protocol`, `connect_timeout`, `idle_timeout`,
+    `sni_read_timeout`, `max_connections`, `allow_ips`, `deny_ips`,
+    `tls_client_ca` / `tls_client_auth` / `tls_client_crl` (when
+    `global_certificates = true` remains enabled, including on-disk CA/CRL
+    file rotation), `remark`, and sink-compatible `access_log` changes.
+  - **Sink-compatible `access_log` changes**: changing the format string,
+    switching to application-log output, or updating filter query
+    parameters (`skip`, `min_status`, `min_latency`, `sample`) applies live;
+    changing the output path or writer parameters (`rolling`, `keep`,
+    `channel_buffer`, `flush_timeout`, syslog transport options) still
+    requires a restart. Structural listener settings (`addr`, `threads`,
+    `reuse_port`, flipping `global_certificates` or changing TLS version/cipher
+    settings, added/removed servers or streams) also still require a restart.
+- **The `health` plugin answers `503` with `"draining":true` during graceful
+  shutdown, with opt-in `basic.shutdown_drain_delay` for two-phase draining.**
+  Once `SIGTERM` or `SIGQUIT` starts draining, readiness checks immediately
+  return `503 Service Unavailable` with `"ready":false,"draining":true` (even
+  while upstreams remain healthy; `draining` is omitted during normal serving).
+  By default (`basic.shutdown_drain_delay` unset), `SIGTERM` closes listening
+  sockets immediately as before; setting e.g. `shutdown_drain_delay = "10s"`
+  holds listeners open during the drain window while `/health` immediately
+  answers `503`, a second `SIGTERM` or `SIGINT` cuts the delay short, and
+  `SIGQUIT` (`-d -u`) passes straight through without delay. See
+  [health](../pingap-plugin/docs/health.md).
+- **New CLI import and quick-start persistence flags:**
+  - `--from-nginx <FILE>` and `--from-caddy <FILE>` convert an Nginx config
+    or Caddyfile into Pingap TOML on stdout (warnings on stderr) without
+    requiring `-c`.
+  - `--save-conf <path>` persists a `--upstream` quick-start configuration to
+    a file, directory, or `etcd://` URL and boots from that storage so admin
+    changes and restarts survive across runs.
+- **Live `[upstreams.*]` reloads refresh static endpoints in place and
+  migrate state across upstream rebuilds.** Changing only static `addrs`
+  (or weights) performs an in-place Endpoint Refresh via `StaticDiscovery`,
+  preserving `backend_stats`, open circuit breakers, `least_conn` inflight
+  counts, active connection counts, `slow_start` progress, and surviving
+  backend health across weight changes while probing only newly added
+  endpoints (with rolling fallback on 1-to-1 replacements). Policy changes
+  and discovery-mode switches trigger a state-migrating Upstream Rebuild
+  (skipping re-probes of dead surviving static backends when health-check
+  probe settings are unchanged), while `remark`-only changes update without
+  probing. See [pingap-upstream](../pingap-upstream/README.md).
+
+### Certificates & ACME
+
+- **ACME orders against Let's Encrypt staging log a warning.** Using
+  `https://acme-staging-v02.api.letsencrypt.org/directory` logs a warning
+  that issued certificates are not trusted by browsers.
+- **`tls_alpn_challenge = true` rejects wildcards, `dns_challenge`, and
+  `tls-rustls`.** Enabling RFC 8737 TLS-ALPN-01 (see
+  [pingap-acme](../pingap-acme/README.md)) fails config validation when
+  combined with `dns_challenge = true`, when any domain starts with `*.`, or
+  when built with `tls-rustls` (Pingora's rustls listener does not support
+  multi-protocol custom ALPN; use `http-01` / `dns-01` or an `openssl`
+  build).
+- **Per-certificate mTLS overrides (`[certificates.*]` `tls_client_ca`,
+  `tls_client_auth`, `tls_client_crl`) and unconditional `421` coalescing
+  guard.** `[certificates.*]` entries can override listener client verification
+  by SNI or opt out with `tls_client_auth = "none"` on `openssl` builds (and
+  are rejected at config validation under `tls-rustls`, where listener-level
+  mTLS hot reload still applies). Dual ECDSA/RSA certificates sharing any
+  domain or `is_default = true` must declare identical client-auth policies
+  (`validate_dual_certificate_client_auth`), active ACME `acme-tls/1`
+  challenge handshakes automatically skip client verification, and any TLS
+  HTTP request whose `Host` resolves to a different client-auth policy than
+  the connection's handshake (or resolves to `require` without a verified
+  client certificate) is rejected with `421 Misdirected Request` even when
+  `strict_sni = false`. See
+  [pingap-certificate](../pingap-certificate/README.md#per-certificate-client-authentication-mtls).
+
+### Admin
+
+- **Read-only accounts and tokens mask secrets in API responses.**
+  `readonly_authorizations` and `readonly_tokens` receive `crc32:` checksums
+  in place of secret fields, credentials, private keys/certificates,
+  sensitive URLs, and resolved `$ENV:` / `$FILE:` values across
+  `/api/configs*`, `/api/config-history*`, and `/api/configs/snapshots`.
+  Writable accounts continue to receive raw values. See
+  [admin](../pingap-plugin/docs/admin.md).
+- **Opt-in Admin MCP Server (`POST <path>/api/mcp`).** Disabled by default
+  (`enable_mcp = false`, returning `404`); enable with `enable_mcp = true` or
+  `--admin ...?enable_mcp=true` to expose a stateless MCP Streamable HTTP
+  (`2025-03-26`) endpoint with 9 read-only tools, 6 write-scoped tools, and
+  read-only resources/schema templates. Read-only credentials only see the 9
+  read-only tools and receive `crc32:` masked secrets; MCP never exposes server
+  restarts and refuses creating, modifying, or deleting `admin` plugins. See
+  [admin](../pingap-plugin/docs/admin.md#mcp-server).
+- **Per-entry optimistic concurrency (`Entry Digest`) across Admin API, Web UI,
+  and MCP.** `GET /api/configs` (and `/api/configs/full`) now includes canonical
+  per-entry SHA-256 `digests` (and `GET /api/configs/{category}/{name}` /
+  successful `POST` writes emit `ETag`). Writes omitting `If-Match` /
+  `If-None-Match` remain unconditional for script compatibility, while conditional
+  writes (sent automatically by the Web Admin UI and optionally via MCP
+  `expected_digest`) enforce per-entry CAS — using atomic etcd `Txn`
+  `mod_revision` checks on `etcd://` — and return `409 Conflict` with latest
+  entry state on mismatch. See
+  [admin](../pingap-plugin/docs/admin.md#per-entry-optimistic-concurrency-entry-digest).
+- **Per-kind isolated diagnostic event rings (`/api/debug/events` & MCP
+  `get_recent_events`).** In-memory diagnostic events are now stored in
+  independent `200`-entry rings per category so `5xx`, `dry_run`, or traffic
+  spikes can no longer evict control-plane `reload_fail` events, and two new
+  categories — `slow` (`Slow Outlier` response-header threshold breaches) and
+  `stream_error` (Layer 4 stream routing/connect/relay failures) — are captured
+  and filterable across the API, MCP tool, and Web Admin Diagnostics view.
+
+### For users of the crates
+
+- **tokio 1.54 is allowed again.** pingora 0.9.1 no longer builds a
+  connection with a buffer of no capacity, so the requirement is no longer
+  `tokio = ">=1.53.3, <1.54"`
+  ([cloudflare/pingora#1059](https://github.com/cloudflare/pingora/issues/1059)).
+  A project that pins tokio below 1.54 can move to 1.54.1.
+- **pingap-config**: `PingapConfig` adds `streams: HashMap<String, StreamConf>`,
+  alongside `StreamConf`, `UpstreamConf.slow_start`,
+  `UpstreamConf.backend_slow_threshold`, `UpstreamConf.h2_ping_interval`,
+  `UpstreamConf::policy_hash_key`, `LocationConf.match_methods`,
+  `LocationConf::predicate_count`, `LocationConf::priority_key`,
+  `LocationConf.retry_status_codes`,
+  `ServerConf` (`allow_ips`, `deny_ips`, `min_send_rate`, `total_drain_timeout`,
+  `keepalive_request_limit`), `CertificateConf` (`tls_alpn_challenge`,
+  `tls_client_ca`, `tls_client_auth`, `tls_client_crl`), `BasicConf`
+  (`shutdown_drain_delay`, `docker_labels_enabled`, `docker_labels_server`,
+  `docker_labels_tls_server`), `listener_tls_files_hash`,
+  `ServerConf::tls_files_hash`, and `StreamConf::tls_files_hash`, plus per-entry
+  optimistic concurrency (`ConfigDigests`, `ConflictDetail`, `EntryCondition`,
+  `Error::Conflict`, `StoredEntry`, `check_entry_condition`,
+  `ConfigManager::update_checked_with_condition`,
+  `ConfigManager::delete_with_condition`, and `Storage` CAS methods).
+- **pingap-discovery**: adds `StaticDiscovery` (`with_enablement`, `replace`,
+  `set_enabled`), `resolve_static_backends`, and `backend_hash_key` for
+  live static endpoint updates; see
+  [pingap-discovery](../pingap-discovery/README.md).
+- **pingap-upstream**: adds `prepare_upstreams` and `PreparedUpstreams` for
+  two-phase live upstream reloads (in-place Endpoint Refresh and
+  state-migrating Upstream Rebuild), adds `BackendStats::with_slow_threshold`,
+  `BackendStats::slow_threshold`, `BackendStats::on_response_with_latency`,
+  and a `slow_threshold` parameter to `BackendStats::matches_config`, and
+  replaces the public `Upstream.key` field with `Upstream::key(&self) -> String`.
+- **pingap-core**: `ConnectionInfo::remote_addr` and
+  `ConnectionInfo::server_addr` changed from `Option<String>` to
+  `Option<AddrStr>` (stack-inlined up to 45 bytes with
+  `Deref<Target = str>`), `get_remote_addr_str` is available alongside
+  `get_remote_addr` to avoid per-request `String` allocations,
+  `UpstreamInfo.address` is `Arc<str>` (like `location` and `name`),
+  `UpstreamInfo` adds `header_wait_started_at: Option<Instant>`,
+  `UpstreamInstance` adds default `on_response_with_latency`, `slow_threshold`,
+  and `has_slow_threshold` methods,
+  `RecentEventKind` adds `Slow` and `StreamError` with per-kind isolated
+  200-entry ring buffers,
+  `OtelTracer::new_upstream_span` takes `impl Into<Cow<'static, str>>`,
+  `ConnectionInfo` adds `proxy_protocol_tlvs: Option<Arc<ProxyProtocolTlvs>>`,
+  `ConnInfo` and `DigestDetail` add `tls_client_auth_policy_id: u128`,
+  `TlsHandshakeInfo` adds `client_auth_policy_id: u128`,
+  and `CtxLogField` adds `ProxyProtocol*` variants.
+- **pingap-location**: `LocationHostIndex::candidate_indices` now returns
+  `CandidateIndices<'_>` (`Deref<Target = [usize]>` and `IntoIterator`)
+  instead of `Vec<usize>`, returning borrowed pre-merged slices on single-bucket
+  hits and inline `SmallVec` storage on multi-bucket merges.
+- **pingap-logger**: `Parser` adds `needs_latency`, and `StreamLogContext`,
+  `StreamLogParser`, and `StreamLogger` are added.
+- **pingap-certificate**: `TlsSettingParams` adds `client_crl: Option<String>`,
+  `tls_handshake_info` takes `client_auth_policy_id: u128`,
+  `validate_streams_tls_for_backend` and
+  `validate_certificates_tls_for_backend` are exported alongside
+  `validate_servers_tls_for_backend`, and per-SNI / live-reload client auth
+  helpers (`ClientAuthMode`, `ClientAuthPolicy`, `CompiledClientAuth`,
+  `ListenerClientAuth`, `DynamicRustlsClientVerifier` on `tls-rustls`,
+  `GlobalCertificate::with_listener_auth`,
+  `CertificateProvider::has_client_auth_overrides`, `resolve_host_client_auth`,
+  `validate_dual_certificate_client_auth`) are added.
+- **pingap-otel**: adds `OtelService`, `set_resource_attributes`,
+  `reload_server_tracer`, `remove_server_tracer`, and `shutdown_all_providers`
+  for live per-server exporter hot reload and graceful flushing.
+
+## 0.16.0 to 0.16.2
+
+Changes released in `0.16.1` and `0.16.2`.
 
 ### Plugins
 
@@ -80,41 +357,18 @@ What is on `main` and in no release yet.
   a client seen as `::ffff:192.168.1.7`. A prefix written as IPv4 is
   unchanged. A prefix shorter than 96 (`::/0`) still matches IPv6 only.
 
-### Servers & Streams
-
-- **New server, stream, and PROXY protocol options are opt-in.** Existing
-  configurations behave unchanged when unset:
-  - `[servers.*]` adds `tls_client_crl` (mTLS CRL verification across OpenSSL
-    and rustls), pre-TLS `allow_ips` / `deny_ips`, `min_send_rate`, and
-    `total_drain_timeout`.
-  - `[streams.*]` adds local TLS termination and mTLS (`global_certificates`,
-    `tls_cipher_list`, `tls_ciphersuites`, `tls_min_version`, `tls_max_version`,
-    `tls_client_ca`, `tls_client_auth`, `tls_client_crl`), `access_log`
-    (presets `combined`/`common`/`short`/`tiny`/`json` and `{stream}`,
-    `{tls_*}`, `{pp_*}`, etc.), and `send_proxy_protocol` (`v1`/`v2`).
-    Under `tls-rustls`, stream `tls_cipher_list` / `tls_ciphersuites` /
-    `tls_min_version` / `tls_max_version` are rejected at config validation,
-    matching `[servers.*]`.
-  - Inbound PROXY protocol v2 headers expose `$proxy_protocol_*` /
-    `$proxy_protocol_tlv_0x..` in header rules and `{:proxy_protocol_*}` in
-    access logs. Like `$tls_client_*`, when a `$proxy_protocol_*` variable is
-    set on a header and no matching TLV is present on the connection, the
-    header is written empty instead of forwarding a client-supplied value.
-
 ### For users of the crates
 
 - **pingap-util**: `home_dir()` is new, and what `resolve_path` expands `~`
   with. `IpRules` stores an IPv4-mapped prefix as the IPv4 network:
   `::ffff:192.168.1.0/120` matches `192.168.1.7`.
 - **pingap-core**: `basic.trusted_proxies` stores a mapped prefix the same
-  way. `ConnectionInfo::remote_addr` and `ConnectionInfo::server_addr` changed
-  from `Option<String>` to `Option<AddrStr>` (stack-inlined up to 45 bytes with
-  `Deref<Target = str>`), and `get_remote_addr_str` is available alongside
-  `get_remote_addr` to avoid per-request `String` allocations.
-- **pingap-location**: `LocationHostIndex::candidate_indices` now returns
-  `CandidateIndices<'_>` (`Deref<Target = [usize]>` and `IntoIterator`)
-  instead of `Vec<usize>`, returning borrowed pre-merged slices on single-bucket
-  hits and inline `SmallVec` storage on multi-bucket merges.
+  way. The proxy calls `handle_request` only when `Plugin::step()` is that
+  callback (the default is `request`); a plugin that runs at another step
+  and does not implement `step()` is no longer called. `handle_response_body`
+  and `handle_upstream_response_body` are called only when
+  `handles_response_body()` or `handles_upstream_response_body()` is true
+  (both default to false). The header callbacks are unchanged.
 - **pingap-imageoptim**: the `image_optim` plugin is no longer registered by
   a constructor before `main`. A program of its own that uses the crate calls
   `pingap_imageoptim::register()` before it creates the plugin; one that does
@@ -122,19 +376,9 @@ What is on `main` and in no release yet.
 - **pingap-plugin**: its plugins are put into the factory the first time
   `get_plugin_factory()` is called, instead of before `main`, which changes
   nothing for a caller. `PluginFactory` is exported. The crates no longer
-  depend on `ctor`.
-- **pingap-plugin**: `PluginFactory::register` returns a `Result` and refuses
-  a category that is empty or already registered. It used to replace the
-  creator. A configuration is unchanged. A second registration of the same
-  name is `Plugin {category} invalid, message: category is already registered`.
-- **pingap-core**: the proxy calls `handle_request` only when
-  `Plugin::step()` is that callback. The default is `request`. A plugin
-  that runs at another step and does not implement `step()` is no longer
-  called. `handle_response_body` and `handle_upstream_response_body` are
-  called only when `handles_response_body()` or
-  `handles_upstream_response_body()` is true; both default to false. A
-  plugin that overrides a body method and leaves the flag false is no
-  longer called. The header callbacks are unchanged.
+  depend on `ctor`. `PluginFactory::register` returns a `Result` and refuses
+  a category that is empty or already registered (`Plugin {category} invalid,
+  message: category is already registered`) instead of replacing the creator.
 - **pingap-proxy**: the compression module of the server is
   `pingap_core::ResponseCompression`, which finishes the brotli streams
   ([#256](https://github.com/vicanso/pingap/issues/256)), no longer
@@ -143,20 +387,11 @@ What is on `main` and in no release yet.
   A lookup of pingora's `ResponseCompression` finds nothing, and your
   plugin leaves compression as it is without an error. It derefs to
   pingora's `ResponseCompressionCtx`, so the calls on it stay the same.
-- **tokio 1.54 is allowed again.** pingora 0.9.1 no longer builds a
-  connection with a buffer of no capacity, so the requirement is no longer
-  `tokio = ">=1.53.3, <1.54"`
-  ([cloudflare/pingora#1059](https://github.com/cloudflare/pingora/issues/1059)).
-  A project that pins tokio below 1.54 can move to 1.54.1.
-- **pingap-core / pingap-logger**: `UpstreamInfo.address` is `Arc<str>` (like
-  `location` and `name`), `OtelTracer::new_upstream_span` takes
-  `impl Into<Cow<'static, str>>`, and `Parser` has `needs_latency`.
-  `ConnectionInfo` adds `proxy_protocol_tlvs: Option<Arc<ProxyProtocolTlvs>>`
-  and `CtxLogField` adds `ProxyProtocol*` variants; `pingap-logger` adds
-  `StreamLogContext`, `StreamLogParser`, and `StreamLogger`.
-- **pingap-certificate**: `TlsSettingParams` adds `client_crl: Option<String>`,
-  and `validate_streams_tls_for_backend` is exported alongside
-  `validate_servers_tls_for_backend`.
+- **tokio below 1.54 (in 0.16.2)**: `0.16.1` and `0.16.2` required
+  `tokio = ">=1.53.3, <1.54"` because pingora 0.9.0 created zero-capacity
+  connection buffers
+  ([cloudflare/pingora#1059](https://github.com/cloudflare/pingora/issues/1059));
+  that constraint is lifted after `0.16.2` with pingora 0.9.1 (see above).
 
 ## From 0.15 to 0.16
 

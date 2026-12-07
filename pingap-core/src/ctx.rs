@@ -398,6 +398,10 @@ pub struct ConnectionInfo {
     /// against that CA: a certificate that does not verify ends the
     /// handshake. Shared by every request on the connection.
     pub tls_client_cert: Option<Arc<TlsClientCert>>,
+    /// Identifier of the client-certificate authentication policy negotiated
+    /// during the TLS handshake (`0` when client auth was disabled). Shared by
+    /// every request on the connection.
+    pub tls_client_auth_policy_id: u128,
     /// TLVs extracted from an inbound PROXY protocol v2 header, if any.
     /// Shared by every request on the connection.
     pub proxy_protocol_tlvs: Option<Arc<ProxyProtocolTlvs>>,
@@ -428,6 +432,9 @@ pub struct TlsHandshakeInfo {
     pub server_name: Option<Arc<str>>,
     /// The verified client certificate, on a server with `tls_client_ca`.
     pub client_cert: Option<Arc<TlsClientCert>>,
+    /// Identifier of the client authentication policy negotiated during the
+    /// TLS handshake (`0` when client auth was disabled).
+    pub client_auth_policy_id: u128,
 }
 
 /// All timing-related metrics for the request lifecycle.
@@ -523,6 +530,30 @@ pub trait UpstreamInstance: Send + Sync {
     /// Nothing happens for an upstream that keeps no stats of its
     /// backends.
     fn on_response(&self, address: &str, status: StatusCode);
+    /// The backend at `address` answered with `status` after waiting
+    /// `header_latency` for its response headers. Defaults to
+    /// [`Self::on_response`]; implementations with `backend_slow_threshold`
+    /// also count responses whose `header_latency` exceeds that threshold as a
+    /// failure.
+    fn on_response_with_latency(
+        &self,
+        address: &str,
+        status: StatusCode,
+        header_latency: Option<Duration>,
+    ) {
+        let _ = header_latency;
+        self.on_response(address, status);
+    }
+    /// Configured `Slow Outlier` response-header latency threshold
+    /// (`backend_slow_threshold`), when active on this upstream.
+    fn slow_threshold(&self) -> Option<Duration> {
+        None
+    }
+    /// Whether this upstream evaluates upstream response-header latency against
+    /// a configured `Slow Outlier` threshold (`backend_slow_threshold`).
+    fn has_slow_threshold(&self) -> bool {
+        self.slow_threshold().is_some()
+    }
     /// Marks the request as finished on this upstream.
     ///
     /// Returns the number of in-flight requests still being processed *after*
@@ -653,6 +684,11 @@ pub struct UpstreamInfo {
     /// Whether an upstream HTTP response status triggered a retry under
     /// `retry_status_codes`.
     pub status_retried: bool,
+    /// Timestamp when the current upstream attempt started waiting for
+    /// response headers (refreshed as request-body chunks arrive prior to
+    /// response headers); `None` when `backend_slow_threshold` is not active
+    /// or once the final response headers have arrived.
+    pub header_wait_started_at: Option<Instant>,
 }
 
 impl Default for UpstreamInfo {
@@ -678,6 +714,7 @@ impl Default for UpstreamInfo {
             backend_inflight: None,
             sticky_cookie: None,
             status_retried: false,
+            header_wait_started_at: None,
         }
     }
 }
@@ -1525,6 +1562,9 @@ pub struct DigestDetail {
     /// The certificate of the peer, where the listener's handshake kept
     /// one for the connection.
     pub tls_client_cert: Option<Arc<TlsClientCert>>,
+    /// Identifier of the client authentication policy negotiated during the
+    /// TLS handshake (`0` when client auth was disabled).
+    pub tls_client_auth_policy_id: u128,
 }
 
 #[inline]
@@ -1585,6 +1625,8 @@ pub fn get_digest_detail(digest: &Digest) -> DigestDetail {
         tls_client_cert: handshake.and_then(|h| h.client_cert.clone()).or_else(
             || ssl_digest.extension.get::<Arc<TlsClientCert>>().cloned(),
         ),
+        tls_client_auth_policy_id: handshake
+            .map_or(0, |h| h.client_auth_policy_id),
     }
 }
 

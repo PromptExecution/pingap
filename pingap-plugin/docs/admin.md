@@ -23,6 +23,7 @@ the admin UI should live on an existing server behind a path prefix.
 | `readonly_tokens` | string[] | `[]` | The same, for tokens that can read and not change anything. |
 | `max_age` | duration | `2d` | How long a signed token is good for, counted from the time it carries. |
 | `ip_fail_limit` | int | `10` | Failed attempts per IP before that IP is blocked for 5 minutes. |
+| `enable_mcp` | bool | `false` | Opt in to expose the stateless MCP Streamable HTTP endpoint at `<path>/api/mcp`. |
 
 ## Via the command line
 
@@ -45,7 +46,7 @@ there are accounts of its kind:
 
 ```bash
 pingap -c /opt/pingap/conf \
-  --admin="pingap:123123@127.0.0.1:3018?readonly=bob:s3cret&token=ci:5e88...d8&readonly_token=monitor:9c2b...7d"
+  --admin="pingap:123123@127.0.0.1:3018?readonly=bob:s3cret&token=ci:5e88...d8&readonly_token=monitor:9c2b...7d&enable_mcp=true"
 ```
 
 | Parameter | Is |
@@ -54,6 +55,7 @@ pingap -c /opt/pingap/conf \
 | `token` | An API token that may write: `name:<sha256 of the token>`. |
 | `readonly_token` | An API token that may look. |
 | `max_age` | How long a login holds (default `2d`). |
+| `enable_mcp` | Enable the opt-in MCP endpoint (`true`/`1` enables, `false`/`0` disables; default `false`). |
 
 They are the `readonly_authorizations`, `tokens` and `readonly_tokens` of the
 plugin, described below, and are checked the same way. `PINGAP_ADMIN_ADDR`
@@ -76,6 +78,7 @@ path = "/pingap"
 authorizations = ["cGluZ2FwOjEyMzEyMw=="]   # pingap:123123
 max_age = "1h"
 ip_fail_limit = 5
+enable_mcp = true
 
 [locations.admin]
 path = "/pingap"
@@ -237,19 +240,25 @@ A request body is read up to 8 MiB; a larger one is answered `413`.
 
 | Method | Route | Purpose |
 | --- | --- | --- |
-| `GET` | `/configs/{category}` | Read configuration for a category |
-| `POST` | `/configs/{category}/{name}` | Create or update one entry |
-| `POST` | `/configs/import` | Import a whole configuration |
+| `GET` | `/configs/{category}` | Read configuration for a category (when `{category}` is `toml`, or `/configs`, includes per-entry SHA-256 `digests`) |
+| `GET` | `/configs/{category}/{name}` | Read a single configuration entry with its `ETag` (`404` when missing) |
+| `POST` | `/configs/{category}/{name}` | Create or update one entry (returns new `ETag`). Accepts optional `If-Match` / `If-None-Match: *` for **Entry Digest** optimistic concurrency (`409 Conflict` with latest entry on mismatch). Pass `?dry_run=1` (or `true`) to validate without saving and return `{ valid, updated_categories, diff, restart_required, left_for_restart, restart_unsupported }` |
+| `POST` | `/configs/import` | Import a whole configuration (TOML, HCL, or KDL). Pass `?dry_run=1` (or `true`) to validate and return the diff preview without saving |
+| `POST` | `/configs/diff` | Validate a candidate configuration (TOML, HCL, or KDL) without saving and return `{ valid, updated_categories, diff, restart_required, left_for_restart, restart_unsupported }` |
+| `GET` | `/configs/snapshots` | List up to 20 recent in-memory full-config snapshots (`{ snapshots: [{ id, created_at, source, remark, hash, lines, toml }] }`); secrets in `toml` are masked as `crc32:` for read-only accounts and tokens |
+| `POST` | `/configs/snapshots` | Manually capture an in-memory snapshot of the current stored configuration (optional JSON body `{ remark }`) |
 | `POST` | `/configs/quick-site` | Atomically create a full site (upstream, location, optional TLS cert/plugins, server binding) |
 | `POST` | `/configs/apply-plugin-preset` | Atomically create/reuse preset plugins, optionally save a reusable `plugin_preset` template in `storages`, and prepend/append plugins to target locations |
-| `DELETE` | `/configs/{category}/{name}` | Delete one entry |
+| `DELETE` | `/configs/{category}/{name}` | Delete one entry (accepts optional `If-Match` / `If-None-Match: *`, returning `409 Conflict` on mismatch) |
 | `GET` | `/config-history/{category}/{name}` | Previous versions, when the storage backend supports history |
-| `GET` | `/basic` | Process info, enabled features (includes the TLS backend name `openssl` / `rustls`), supported plugins, upstream health, and `restart_unsupported`: why this process cannot be restarted from here (`container`, `foreground`, `platform`), empty where it can |
-| `GET` | `/certificates` | The domains, issuer, validity and ACME source of the loaded certificates. Not the certificates themselves, nor their keys: both used to be in the response, the key read from its file where the configuration only names one. |
+| `GET` | `/basic` | Process info, enabled features (includes the TLS backend name `openssl` / `rustls`), supported plugins, upstream health, `mcp_enabled`, and `restart_unsupported`: why this process cannot be restarted from here (`container`, `foreground`, `platform`), empty where it can |
+| `GET` | `/traffic` | Read the last 15 minutes of in-memory 10-second traffic buckets (`interval`, `time`, `requests`, `status_2xx`–`status_5xx`, latency stats, per-upstream buckets, L4 `streams` summaries, and `cache_memory_evictions`) |
+| `GET` | `/certificates` | Loaded certificates by name: `domains`, `acme`, `not_after`, `not_before`, `issuer`, `issuer_cn`, `is_ca`, `ocsp_stapling`, `ocsp_stapled`, `chain_count`, and `renewal_days`. Not the certificates themselves, nor their keys: both used to be in the response, the key read from its file where the configuration only names one. |
 | `POST` | `/aes` | AES encrypt/decrypt helper used by the UI for secrets |
 | `POST` | `/convert-config` | Converts an Nginx config or Caddyfile snippet (`{ format, content }`) into Pingap TOML and returns `{ toml, warnings }` for preview before importing |
 | `POST` | `/debug/route-match` | Simulates route selection (`normalize_path`, `HostIndex`, condition headers/query/cookies, `rewrite`) without side effects and returns the matched location, plugin chain, and all evaluated candidates |
-| `GET` | `/debug/events` | Reads up to 200 recent in-memory diagnostic events (`kind=5xx`, `dry_run`, `reload_fail`, `limit=1..200`) |
+| `GET` | `/debug/events` | Reads recent in-memory diagnostic events from per-kind isolated 200-entry rings (`kind=5xx`, `slow`, `stream_error`, `dry_run`, `reload_fail`, `limit=1..200`) |
+| `POST` | `/mcp` | Stateless MCP Streamable HTTP endpoint (JSON-RPC 2.0, `protocolVersion: "2025-03-26"`). Opt-in via `enable_mcp = true` (returns `404` when disabled, `405` with `Allow: POST` for other methods) |
 | `POST` | `/restart` | Trigger a graceful restart. Answered `400` with the reason where none can be made: pingap in the foreground or as the first process of a container, anywhere but on Linux, a new listen address that cannot be bound, a replacement that does not come up |
 
 `/basic` describes the process: its `user`, `group` and `config_hash` are
@@ -262,6 +271,25 @@ storage on each request, and `config_hash` is that of an empty configuration.
 `certificate`, `storage`. A `POST` to any other category is answered `400`
 (`pingap`, the name the UI posts the basic config under, is accepted as
 `basic`).
+
+### Per-entry optimistic concurrency (`Entry Digest`)
+
+- `GET /api/configs` (and `/api/configs/full`) includes a `digests` map keyed by
+  category and entry name (SHA-256 hex of the canonical TOML entry; computed over
+  masked secrets for read-only accounts/tokens). `GET /api/configs/{category}/{name}`
+  returns that digest in its `ETag` response header, and successful `POST`
+  saves return the updated `ETag`.
+- **Backward-compatible enforcement:** Custom scripts that omit `If-Match` /
+  `If-None-Match` continue to write unconditionally. Clients that send `If-Match`
+  (strong/weak `ETag`, comma-separated list, or `*`) or `If-None-Match: *` on
+  `POST` or `DELETE` are checked against that single entry's current digest —
+  edits to other items never conflict.
+- On mismatch (or when the backend etcd revision changed between read and CAS
+  commit), the API returns `409 Conflict` with the current `ETag` and a JSON body
+  `{ code: "conflict", message, category, name, expected_digest, current_digest, current_config }`.
+  The Web Admin UI automatically sends `If-Match` / `If-None-Match: *` and opens
+  a conflict resolution dialog offering **Reload Latest** or **Force Overwrite /
+  Force Remove**.
 
 ### What a write is checked against
 
@@ -303,6 +331,48 @@ TS=$(date +%s)
 TOKEN=$(printf 'pingap:123123:%s' "$TS" | shasum -a 256 | cut -d' ' -f1)
 curl -H "Authorization: $TOKEN:$TS" http://127.0.0.1:3018/api/basic
 ```
+
+## MCP Server
+
+When `enable_mcp = true` (or `--admin ...?enable_mcp=true`), Pingap exposes a stateless MCP Streamable HTTP endpoint (`protocolVersion: "2025-03-26"`, JSON-RPC 2.0) at `POST <path>/api/mcp`. By default `enable_mcp` is `false` and requests to `/api/mcp` return `404`. Non-`POST` requests when enabled return `405 Method Not Allowed` with `Allow: POST`.
+
+The endpoint shares the exact authentication, IP failure limiting, credential-less cross-origin protections, 8 MiB request-body limit, validation, snapshot recording, secret masking, and audit logging of the Admin REST API.
+
+### Client configuration
+
+Configure a read-only (`readonly_tokens`) or read-write (`tokens`) Bearer API token in the admin plugin, then point your MCP client at `<path>/api/mcp`:
+
+```json
+{
+  "mcpServers": {
+    "pingap": {
+      "url": "http://127.0.0.1:3018/api/mcp",
+      "headers": {
+        "Authorization": "Bearer <your-api-token>"
+      }
+    }
+  }
+}
+```
+
+### Tools and resources
+
+- **Read-only tools (9, available to both read-only and read-write credentials):**
+  `get_basic`, `get_config` (accepts optional `name` for single-entry inspection with its `digest` and `include_digests: true` for category digests), `get_traffic`, `list_certificates`, `get_recent_events` (filters `all`, `5xx`, `slow`, `stream_error`, `dry_run`, or `reload_fail` across per-kind isolated 200-entry rings), `simulate_route_match`, `convert_config`, `list_snapshots`, `get_config_history`.
+- **Write-scoped tools (6, read-write credentials only):**
+  `preview_config_diff`, `upsert_config` (accepts optional `expected_digest`: digest hex/`ETag`, `""` create-only, or `"*"` existing-only; returns `{ saved, category, name, digest }` or structured conflict payload on mismatch), `delete_config` (accepts optional `expected_digest`), `quick_site`, `apply_plugin_preset`, `restore_snapshot`.
+- **Resources & templates:**
+  - `pingap://basic` (`application/json`)
+  - `pingap://config/full` (`application/toml`, secrets masked as `crc32:` for read-only credentials)
+  - `pingap://traffic` (`application/json`)
+  - `pingap://certificates` (`application/json`)
+  - `pingap://schema/{category}` (`application/json`, sorted known field keys for `basic`, `server`, `stream`, `location`, `upstream`, `certificate`, `storage`)
+
+### Read-only and safety guarantees
+
+- **Read-only filtering and masking:** When authenticated with `readonly_authorizations` or `readonly_tokens`, `tools/list` returns only the 9 read-only tools, all secret fields and resolved `$ENV:`/`$FILE:` values returned by `get_config`, `get_config_history`, `list_snapshots`, and `pingap://config/full` are masked as `crc32:` checksums, and any call to a write-scoped tool is refused and recorded with status `403` in the admin audit log.
+- **`admin` plugins are protected:** MCP cannot create, modify, overwrite, target, or delete any plugin with `category = "admin"` across `upsert_config`, `delete_config`, `quick_site`, `apply_plugin_preset`, or `restore_snapshot` (snapshot restores require the set of `admin` plugins in the snapshot to match the stored configuration byte-for-byte). Refused attempts are audited with status `403`.
+- **Server restarts are not exposed:** No restart tool is registered or accepted via MCP (`restart_server` returns a JSON-RPC error). Changes requiring a listener or thread restart (`restart_required = true` from `preview_config_diff` / `dry_run: true`) must still be applied through the Web Admin UI or `POST /api/restart`.
 
 ## Control-panel mode
 

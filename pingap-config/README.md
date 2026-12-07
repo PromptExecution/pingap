@@ -16,6 +16,7 @@ pub struct PingapConfig {
     pub upstreams: HashMap<String, UpstreamConf>,
     pub locations: HashMap<String, LocationConf>,
     pub servers: HashMap<String, ServerConf>,
+    pub streams: HashMap<String, StreamConf>,
     pub plugins: HashMap<String, PluginConf>,
     pub certificates: HashMap<String, CertificateConf>,
     pub storages: HashMap<String, StorageConf>,
@@ -26,6 +27,7 @@ pub struct PingapConfig {
 | --- | --- |
 | `basic` | Process-wide settings: threads, user/group, pid file, logging, webhooks, Sentry, Pyroscope, trusted proxies |
 | `servers` | Listeners: address, TLS, HTTP/2, access log, metrics, which locations they serve |
+| `streams` | Layer 4 listeners: address, default or SNI-routed upstreams, local TLS/mTLS, PROXY protocol, access log |
 | `locations` | Routing rules: host/path matching, rewrite, headers, plugins, limits |
 | `upstreams` | Backend pools: addresses, discovery, load balancing, health checks, timeouts, circuit breaking |
 | `plugins` | Plugin instances, keyed by name, with `category` selecting the implementation |
@@ -297,6 +299,15 @@ In `Single` mode both updates and deletes are read-modify-write followed by one
 `ConfigManager` serializes those read-modify-write cycles behind a mutex so
 concurrent admin and ACME writes cannot clobber each other.
 
+For cross-process or multi-editor optimistic concurrency, `ConfigManager`
+provides per-item **Entry Digest** checks (`EntryCondition`,
+`update_checked_with_condition`, `delete_with_condition`, returning
+`Error::Conflict` with `ConflictDetail` on mismatch). On `etcd://` in
+`MultiByItem` mode, `EtcdStorage` implements `fetch_entry`, `save_if_revision`,
+and `delete_if_revision` via atomic etcd `Txn` `mod_revision` /
+`create_revision` compare-and-swap so concurrent control-plane writers cannot
+suffer a TOCTOU race.
+
 ## Configuration formats
 
 The same configuration can be written as TOML (canonical), HCL or KDL. When
@@ -368,9 +379,9 @@ server "https" {
 
 In KDL a node with one value is that value and a node with several is a list.
 The fields that are always lists (`addrs`, `locations`, `plugins`, `includes`,
-`modules`, `proxy_set_headers`, `proxy_add_headers`, `match_headers`,
-`match_query`, `match_cookies`, `trusted_proxies`, `webhook_notifications`,
-`webhook_headers`, `labels`) are lists with one value too. For any other field, a plugin's for example, a
+`modules`, `proxy_set_headers`, `proxy_add_headers`, `match_methods`,
+`match_headers`, `match_query`, `match_cookies`, `trusted_proxies`,
+`webhook_notifications`, `webhook_headers`, `labels`) are lists with one value too. For any other field, a plugin's for example, a
 list of one is written with `item` children, which is also what `--to-kdl`
 produces:
 

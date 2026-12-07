@@ -12,6 +12,7 @@ pub struct PingapConfig {
     pub upstreams: HashMap<String, UpstreamConf>,
     pub locations: HashMap<String, LocationConf>,
     pub servers: HashMap<String, ServerConf>,
+    pub streams: HashMap<String, StreamConf>,
     pub plugins: HashMap<String, PluginConf>,
     pub certificates: HashMap<String, CertificateConf>,
     pub storages: HashMap<String, StorageConf>,
@@ -22,6 +23,7 @@ pub struct PingapConfig {
 | --- | --- |
 | `basic` | 进程级设置：线程、用户/组、pid 文件、日志、webhook、Sentry、Pyroscope、可信代理 |
 | `servers` | 监听器：地址、TLS、HTTP/2、访问日志、指标、服务的 location |
+| `streams` | 四层监听器：地址、默认/SNI 路由上游、本地 TLS/mTLS、PROXY protocol、访问日志 |
 | `locations` | 路由规则：主机/路径匹配、改写、头、插件、限制 |
 | `upstreams` | 后端池：地址、发现、负载均衡、健康检查、超时、熔断 |
 | `plugins` | 插件实例，按名称索引，`category` 选择实现 |
@@ -142,6 +144,8 @@ pub trait Storage: Send + Sync {
 
 在 `Single` 模式下，更新与删除都是读-改-写后一次 `save`，因此后端只需实现 `fetch` 与 `save`。`ConfigManager` 用互斥锁串行这些读改写，避免并发 admin 与 ACME 写入互相覆盖。
 
+针对跨会话或多实例并发编辑，`ConfigManager` 提供了单条目 **Entry Digest** 乐观并发接口（`EntryCondition`、`update_checked_with_condition`、`delete_with_condition`，冲突时返回携带 `ConflictDetail` 的 `Error::Conflict`）。在 `etcd://` 的 `MultiByItem` 布局下，`EtcdStorage` 通过 `fetch_entry`、`save_if_revision` 与 `delete_if_revision` 将前置条件映射到底层原子 `Txn`（比较 `mod_revision` / `create_revision`），消除多控制面节点之间的 TOCTOU 竞态。
+
 ## 配置格式
 
 同一配置可写为 TOML（规范）、HCL 或 KDL。加载目录时优先 `.toml`；没有则试 `.hcl`，再试 `.kdl`。HCL 与 KDL 在内存中转为 TOML，下游一律看到 TOML。
@@ -204,7 +208,7 @@ server "https" {
 }
 ```
 
-KDL 里只有一个值的节点就是这个值，有多个值的节点是列表。固定为列表的字段（`addrs`、`locations`、`plugins`、`includes`、`modules`、`proxy_set_headers`、`proxy_add_headers`、`match_headers`、`match_query`、`match_cookies`、`trusted_proxies`、`webhook_notifications`、`webhook_headers`、`labels`）只有一个值时也是列表。其他字段（例如插件的字段）要表示只有一个元素的列表时，用 `item` 子节点，`--to-kdl` 输出的也是这种写法：
+KDL 里只有一个值的节点就是这个值，有多个值的节点是列表。固定为列表的字段（`addrs`、`locations`、`plugins`、`includes`、`modules`、`proxy_set_headers`、`proxy_add_headers`、`match_methods`、`match_headers`、`match_query`、`match_cookies`、`trusted_proxies`、`webhook_notifications`、`webhook_headers`、`labels`）只有一个值时也是列表。其他字段（例如插件的字段）要表示只有一个元素的列表时，用 `item` 子节点，`--to-kdl` 输出的也是这种写法：
 
 ```text
 plugin "blockList" {

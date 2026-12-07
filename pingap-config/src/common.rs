@@ -254,6 +254,18 @@ pub struct CertificateConf {
     /// certificate: the responder the certificate names is asked, and
     /// asked again before its answer runs out. Default `false`.
     pub ocsp_stapling: Option<bool>,
+    /// Client CA certificates (PEM path, base64-encoded PEM, or raw PEM)
+    /// verified during the TLS handshake when the SNI matches this
+    /// certificate, overriding the listener's `tls_client_ca`.
+    pub tls_client_ca: Option<String>,
+    /// Client certificate verification mode for connections matching this
+    /// certificate: `"require"` (default when `tls_client_ca` is set),
+    /// `"optional"`, or `"none"` (opt out of listener-level client auth).
+    pub tls_client_auth: Option<String>,
+    /// Optional X.509 CRL(s) (PEM path, base64-encoded PEM, or raw PEM)
+    /// checked during mTLS verification for this certificate. Requires
+    /// `tls_client_ca`.
+    pub tls_client_crl: Option<String>,
     /// Optional description/notes about this certificate
     pub remark: Option<String>,
 }
@@ -285,15 +297,20 @@ fn validate_cert(value: &str) -> Result<()> {
 }
 
 impl CertificateConf {
-    /// The files the certificate and its key are read from, when they are
-    /// given as paths and not as their content.
+    /// The files the certificate, its key, and any per-certificate mTLS CA/CRL
+    /// are read from, when given as paths rather than inline content.
     fn files(&self) -> impl Iterator<Item = std::path::PathBuf> + '_ {
-        [&self.tls_cert, &self.tls_key]
-            .into_iter()
-            .flatten()
-            .filter(|value| !is_pem(value))
-            .map(|value| std::path::PathBuf::from(resolve_path(value)))
-            .filter(|path| path.is_file())
+        [
+            &self.tls_cert,
+            &self.tls_key,
+            &self.tls_client_ca,
+            &self.tls_client_crl,
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|value| !is_pem(value))
+        .map(|value| std::path::PathBuf::from(resolve_path(value)))
+        .filter(|path| path.is_file())
     }
     /// Whether the certificate or its key comes from a file. Its
     /// [`Hashable::hash_key`] then changes with the content of the file,
@@ -332,35 +349,71 @@ impl Hashable for CertificateConf {
 
         // 2. Iterate through the optional certificate and key file paths.
         for path in self.files() {
-            match File::open(&path) {
-                Ok(file) => {
-                    let mut reader = BufReader::new(file);
-                    let mut buffer = [0; 8192];
-
-                    loop {
-                        match reader.read(&mut buffer) {
-                            Ok(0) => break, // End of file reached successfully.
-                            Ok(bytes_read) => {
-                                // Hash the chunk that was read.
-                                hasher.write(&buffer[..bytes_read]);
-                            },
-                            Err(e) => {
-                                hasher.write(b"Error reading file content:");
-                                hasher.write(e.to_string().as_bytes());
-                                break;
-                            },
-                        }
-                    }
-                },
-                Err(e) => {
-                    hasher.write(b"Error opening file:");
-                    hasher.write(e.to_string().as_bytes());
-                },
-            }
+            hash_file_contents(&path, &mut hasher);
         }
 
         format!("{:x}", hasher.finish())
     }
+}
+
+fn hash_file_contents(path: &std::path::Path, hasher: &mut DefaultHasher) {
+    match File::open(path) {
+        Ok(file) => {
+            let mut reader = BufReader::new(file);
+            let mut buffer = [0; 8192];
+
+            loop {
+                match reader.read(&mut buffer) {
+                    Ok(0) => break, // End of file reached successfully.
+                    Ok(bytes_read) => {
+                        hasher.write(&buffer[..bytes_read]);
+                    },
+                    Err(e) => {
+                        hasher.write(b"Error reading file content:");
+                        hasher.write(e.to_string().as_bytes());
+                        break;
+                    },
+                }
+            }
+        },
+        Err(e) => {
+            hasher.write(b"Error opening file:");
+            hasher.write(e.to_string().as_bytes());
+        },
+    }
+}
+
+pub fn listener_tls_files_hash(
+    global_certificates: Option<bool>,
+    tls_client_ca: Option<&str>,
+    tls_client_crl: Option<&str>,
+) -> Option<u64> {
+    if !global_certificates.unwrap_or_default() {
+        return None;
+    }
+    let mut files = Vec::new();
+    for (label, value) in [("ca", tls_client_ca), ("crl", tls_client_crl)] {
+        let Some(raw) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+            continue;
+        };
+        if is_pem(raw) {
+            continue;
+        }
+        let path = std::path::PathBuf::from(resolve_path(raw));
+        if path.is_file() {
+            files.push((label, path));
+        }
+    }
+    if files.is_empty() {
+        return None;
+    }
+    let mut hasher = DefaultHasher::new();
+    for (label, path) in files {
+        hasher.write(label.as_bytes());
+        hasher.write(path.to_string_lossy().as_bytes());
+        hash_file_contents(&path, &mut hasher);
+    }
+    Some(hasher.finish())
 }
 
 impl Validate for CertificateConf {
@@ -429,11 +482,56 @@ impl Validate for CertificateConf {
             });
         }
 
+        self.validate_client_auth()?;
         self.validate_acme_server()
     }
 }
 
 impl CertificateConf {
+    fn validate_client_auth(&self) -> Result<()> {
+        fn given(value: Option<&str>) -> Option<&str> {
+            value.map(str::trim).filter(|value| !value.is_empty())
+        }
+        let ca = given(self.tls_client_ca.as_deref());
+        let auth = given(self.tls_client_auth.as_deref());
+        let crl = given(self.tls_client_crl.as_deref());
+        let invalid = |message: &str| Error::Invalid {
+            message: message.to_string(),
+        };
+        match auth {
+            None | Some("require") | Some("optional") | Some("none") => {},
+            Some(_) => {
+                return Err(invalid(
+                    "tls_client_auth should be require, optional or none",
+                ));
+            },
+        }
+        if auth == Some("none") {
+            if ca.is_some() || crl.is_some() {
+                return Err(invalid(
+                    "tls_client_auth = \"none\" cannot be combined with tls_client_ca or tls_client_crl",
+                ));
+            }
+            return Ok(());
+        }
+        if auth.is_some() && ca.is_none() {
+            return Err(invalid("tls_client_auth needs tls_client_ca"));
+        }
+        if let Some(ca) = ca
+            && is_pem(ca)
+        {
+            validate_cert(ca)?;
+        }
+        if let Some(crl) = crl {
+            if ca.is_none() {
+                return Err(invalid("tls_client_crl needs tls_client_ca"));
+            }
+            if is_pem(crl) {
+                validate_inline_crl_pem(crl)?;
+            }
+        }
+        Ok(())
+    }
     /// What says where a certificate is ordered and how: each of them is
     /// read when an order is made, which is weeks after the entry was
     /// written, so a slip is reported here.
@@ -660,6 +758,13 @@ pub struct UpstreamConf {
     #[serde(with = "pingap_util::duration_serde")]
     pub backend_stats_interval: Option<Duration>,
 
+    /// Upstream response-header latency threshold above which a response is
+    /// counted as a Slow Outlier failure in `backend_stats` / circuit breaking,
+    /// without aborting the response or penalizing body streaming.
+    #[serde(default)]
+    #[serde(with = "pingap_util::duration_serde")]
+    pub backend_slow_threshold: Option<Duration>,
+
     /// Application Layer Protocol Negotiation for TLS
     pub alpn: Option<String>,
 
@@ -720,6 +825,12 @@ pub struct UpstreamConf {
     /// 2 GiB - 1; pingora defaults to 8 MiB.
     #[serde(default, serialize_with = "serialize_byte_size")]
     pub h2_connection_window_size: Option<ByteSize>,
+
+    /// Interval for sending HTTP/2 PING frames on upstream HTTP/2 connections
+    /// (`alpn = "H2"` or `"H2H1"`) to detect and evict unresponsive connections.
+    #[serde(default)]
+    #[serde(with = "pingap_util::duration_serde")]
+    pub h2_ping_interval: Option<Duration>,
 
     /// Timeout for establishing new connections
     #[serde(default)]
@@ -874,6 +985,20 @@ impl Validate for UpstreamConf {
         if self.slow_start.is_some_and(|d| d.is_zero()) {
             return Err(Error::Invalid {
                 message: "slow_start must be greater than zero".to_string(),
+            });
+        }
+
+        if self.backend_slow_threshold.is_some_and(|d| d.is_zero()) {
+            return Err(Error::Invalid {
+                message: "backend_slow_threshold must be greater than zero"
+                    .to_string(),
+            });
+        }
+
+        if self.h2_ping_interval.is_some_and(|d| d.is_zero()) {
+            return Err(Error::Invalid {
+                message: "h2_ping_interval must be greater than zero"
+                    .to_string(),
             });
         }
 
@@ -1253,6 +1378,10 @@ pub struct LocationConf {
     /// Host/domain name to match requests against
     pub host: Option<String>,
 
+    /// Optional HTTP methods (e.g. `["GET", "HEAD"]`, case-insensitive) that
+    /// this location matches; unmatched methods fall through to lower-priority
+    /// locations.
+    pub match_methods: Option<Vec<String>>,
     /// Optional request match conditions ("name:value" for an exact value, or
     /// "name" for presence) on headers / query params / cookies respectively.
     /// The location matches only when path/host match AND every listed
@@ -1426,7 +1555,30 @@ impl LocationConf {
         }
 
         self.validate_retry_status_codes()?;
+        self.validate_match_methods()?;
 
+        Ok(())
+    }
+
+    fn validate_match_methods(&self) -> Result<()> {
+        let Some(methods) = self.match_methods.as_deref() else {
+            return Ok(());
+        };
+        for entry in methods {
+            let trimmed = entry.trim();
+            let valid = !trimmed.is_empty()
+                && !trimmed
+                    .bytes()
+                    .any(|b| b.is_ascii_whitespace() || b == b',')
+                && http::Method::from_bytes(trimmed.as_bytes()).is_ok();
+            if !valid {
+                return Err(Error::Invalid {
+                    message: format!(
+                        "match_methods {entry:?} is invalid HTTP method"
+                    ),
+                });
+            }
+        }
         Ok(())
     }
 
@@ -1498,6 +1650,26 @@ impl LocationConf {
         }
 
         weight
+    }
+
+    /// Returns the number of active route-predicate dimensions (`0..=4`) across
+    /// `match_methods`, `match_headers`, `match_query`, and `match_cookies`.
+    pub fn predicate_count(&self) -> u8 {
+        let has_items = |opt: Option<&[String]>| {
+            opt.is_some_and(|items| {
+                items.iter().any(|item| !item.trim().is_empty())
+            })
+        };
+        u8::from(has_items(self.match_methods.as_deref()))
+            + u8::from(has_items(self.match_headers.as_deref()))
+            + u8::from(has_items(self.match_query.as_deref()))
+            + u8::from(has_items(self.match_cookies.as_deref()))
+    }
+
+    /// Returns the `(weight, predicate_count)` priority key used when ordering
+    /// a server's locations (higher sorts first).
+    pub fn priority_key(&self) -> (u16, u8) {
+        (self.get_weight(), self.predicate_count())
     }
 }
 
@@ -1915,6 +2087,16 @@ impl ServerConf {
         )
     }
 
+    /// Hashes the contents of any on-disk `tls_client_ca` or `tls_client_crl`
+    /// files when `global_certificates` is enabled, returning `None` otherwise.
+    pub fn tls_files_hash(&self) -> Option<u64> {
+        listener_tls_files_hash(
+            self.global_certificates,
+            self.tls_client_ca.as_deref(),
+            self.tls_client_crl.as_deref(),
+        )
+    }
+
     /// The HTTP/2 knobs are forwarded to the h2 crate as SETTINGS, which
     /// does not check them itself: a zero or an oversized value would only
     /// surface as a protocol error on the first client connection.
@@ -2274,6 +2456,16 @@ impl StreamConf {
         Ok(())
     }
 
+    /// Hashes the contents of any on-disk `tls_client_ca` or `tls_client_crl`
+    /// files when `global_certificates` is enabled, returning `None` otherwise.
+    pub fn tls_files_hash(&self) -> Option<u64> {
+        listener_tls_files_hash(
+            self.global_certificates,
+            self.tls_client_ca.as_deref(),
+            self.tls_client_crl.as_deref(),
+        )
+    }
+
     /// Validates this stream entry, optionally checking referenced upstreams
     /// against the full configuration's upstream name list.
     pub fn validate_with_upstreams(
@@ -2365,6 +2557,14 @@ pub struct BasicConf {
     #[serde(default)]
     #[serde(with = "pingap_util::duration_serde")]
     pub graceful_shutdown_timeout: Option<Duration>,
+    /// Optional pre-drain delay after `SIGTERM` before closing listening
+    /// sockets (default: none / immediate close). While waiting, `/health`
+    /// immediately answers `503` with `"draining":true` so load balancers
+    /// and Kubernetes can pull the instance out of rotation while listeners
+    /// keep serving in-flight and propagation-delayed requests.
+    #[serde(default)]
+    #[serde(with = "pingap_util::duration_serde")]
+    pub shutdown_drain_delay: Option<Duration>,
     /// Maximum number of idle connections to keep in upstream connection pool
     pub upstream_keepalive_pool_size: Option<usize>,
     /// Trusted downstream proxy IPs/CIDRs. When set, `X-Forwarded-For` /
@@ -2692,6 +2892,18 @@ pub trait Hashable: Hash {
     }
 }
 impl Hashable for UpstreamConf {}
+
+impl UpstreamConf {
+    /// Returns the hash key of this upstream's policy (`discovery` normalized
+    /// via `guess_discovery`, excluding `addrs` and `remark`).
+    pub fn policy_hash_key(&self) -> String {
+        let mut policy = self.clone();
+        policy.discovery = Some(self.guess_discovery());
+        policy.addrs.clear();
+        policy.remark = None;
+        policy.hash_key()
+    }
+}
 impl Hashable for LocationConf {}
 
 pub type PluginConf = Map<String, Value>;
@@ -4366,6 +4578,74 @@ h2_connection_window_size = "16mib"
     }
 
     #[test]
+    fn test_upstream_slow_threshold_and_h2_ping_interval() {
+        let conf: UpstreamConf = toml::from_str(
+            r#"
+addrs = ["127.0.0.1:8080"]
+alpn = "H2"
+backend_slow_threshold = "500ms"
+h2_ping_interval = "15s"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            Some(Duration::from_millis(500)),
+            conf.backend_slow_threshold
+        );
+        assert_eq!(Some(Duration::from_secs(15)), conf.h2_ping_interval);
+        assert_eq!(true, conf.validate().is_ok());
+
+        let toml = toml::to_string(&conf).unwrap();
+        assert_eq!(true, toml.contains("backend_slow_threshold = \"500ms\""));
+        assert_eq!(true, toml.contains("h2_ping_interval = \"15s\""));
+        let restored: UpstreamConf = toml::from_str(&toml).unwrap();
+        assert_eq!(
+            conf.backend_slow_threshold,
+            restored.backend_slow_threshold
+        );
+        assert_eq!(conf.h2_ping_interval, restored.h2_ping_interval);
+
+        // Absent by default.
+        let base = UpstreamConf {
+            addrs: vec!["127.0.0.1:8080".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(None, base.backend_slow_threshold);
+        assert_eq!(None, base.h2_ping_interval);
+        assert_eq!(true, base.validate().is_ok());
+
+        // Policy hash key reflects both fields so hot reload triggers rebuild.
+        let mut with_slow = base.clone();
+        with_slow.backend_slow_threshold = Some(Duration::from_millis(500));
+        assert_ne!(base.policy_hash_key(), with_slow.policy_hash_key());
+
+        let mut with_ping = base.clone();
+        with_ping.h2_ping_interval = Some(Duration::from_secs(15));
+        assert_ne!(base.policy_hash_key(), with_ping.policy_hash_key());
+
+        // Zero duration is rejected for both fields.
+        let zero_slow = UpstreamConf {
+            addrs: vec!["127.0.0.1:8080".to_string()],
+            backend_slow_threshold: Some(Duration::ZERO),
+            ..Default::default()
+        };
+        assert_eq!(
+            "Invalid error backend_slow_threshold must be greater than zero",
+            zero_slow.validate().unwrap_err().to_string()
+        );
+
+        let zero_ping = UpstreamConf {
+            addrs: vec!["127.0.0.1:8080".to_string()],
+            h2_ping_interval: Some(Duration::ZERO),
+            ..Default::default()
+        };
+        assert_eq!(
+            "Invalid error h2_ping_interval must be greater than zero",
+            zero_ping.validate().unwrap_err().to_string()
+        );
+    }
+
+    #[test]
     fn test_upstream_send_proxy_protocol() {
         let conf: UpstreamConf = toml::from_str(
             r#"
@@ -4693,6 +4973,61 @@ write_timeout = "1m"
 
         conf.host = Some("".to_string());
         assert_eq!(0, conf.get_weight());
+    }
+
+    #[test]
+    fn test_location_match_methods_validation_and_priority_key() {
+        let upstream_names = vec!["upstream1".to_string()];
+        for ok in [
+            vec![],
+            vec!["GET".to_string(), "head".to_string(), "PURGE".to_string()],
+        ] {
+            let conf = LocationConf {
+                upstream: Some("upstream1".to_string()),
+                match_methods: Some(ok.clone()),
+                ..Default::default()
+            };
+            assert!(
+                conf.validate_with_upstream(Some(&upstream_names)).is_ok(),
+                "{ok:?}"
+            );
+        }
+
+        for bad in ["", "   ", "GET,POST", "GET POST", "G:T"] {
+            let conf = LocationConf {
+                upstream: Some("upstream1".to_string()),
+                match_methods: Some(vec![bad.to_string()]),
+                ..Default::default()
+            };
+            let err = conf
+                .validate_with_upstream(Some(&upstream_names))
+                .expect_err(bad)
+                .to_string();
+            assert!(err.contains("match_methods"), "{bad}: {err}");
+        }
+
+        let base = LocationConf {
+            path: Some("/v1/items".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(0, base.predicate_count());
+        assert_eq!((521, 0), base.priority_key());
+
+        let with_methods = LocationConf {
+            match_methods: Some(vec!["GET".to_string(), "HEAD".to_string()]),
+            ..base.clone()
+        };
+        assert_eq!(1, with_methods.predicate_count());
+        assert_eq!((521, 1), with_methods.priority_key());
+
+        let with_all = LocationConf {
+            match_headers: Some(vec!["x-canary:1".to_string()]),
+            match_query: Some(vec!["v:2".to_string()]),
+            match_cookies: Some(vec!["beta".to_string()]),
+            ..with_methods
+        };
+        assert_eq!(4, with_all.predicate_count());
+        assert_eq!((521, 4), with_all.priority_key());
     }
 
     #[test]
@@ -5698,8 +6033,103 @@ ai02RHnemmqJaNepfmCdyec=
         assert_eq!(true, result.is_ok());
 
         // spellchecker:off
-        assert_eq!("250b929b468ebd45", conf.hash_key());
+        assert_eq!("fe777f936b2b17eb", conf.hash_key());
         // spellchecker:on
+    }
+
+    #[test]
+    fn test_certificate_client_auth_validation_and_hash() {
+        let fake_ca = base64_encode(
+            "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----",
+        );
+        let fake_crl = base64_encode(
+            "-----BEGIN X509 CRL-----\nMIIB\n-----END X509 CRL-----",
+        );
+        for mode in [None, Some("require"), Some("optional")] {
+            let conf = CertificateConf {
+                tls_client_ca: Some(fake_ca.clone()),
+                tls_client_auth: mode.map(str::to_string),
+                tls_client_crl: Some(fake_crl.clone()),
+                ..Default::default()
+            };
+            assert_eq!(true, conf.validate().is_ok(), "mode={mode:?}");
+        }
+        let none_conf = CertificateConf {
+            tls_client_auth: Some("none".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(true, none_conf.validate().is_ok());
+
+        for (conf, expected) in [
+            (
+                CertificateConf {
+                    tls_client_ca: Some(fake_ca.clone()),
+                    tls_client_auth: Some("none".to_string()),
+                    ..Default::default()
+                },
+                "tls_client_auth = \"none\" cannot be combined",
+            ),
+            (
+                CertificateConf {
+                    tls_client_crl: Some(fake_crl.clone()),
+                    tls_client_auth: Some("none".to_string()),
+                    ..Default::default()
+                },
+                "tls_client_auth = \"none\" cannot be combined",
+            ),
+            (
+                CertificateConf {
+                    tls_client_auth: Some("require".to_string()),
+                    ..Default::default()
+                },
+                "tls_client_auth needs tls_client_ca",
+            ),
+            (
+                CertificateConf {
+                    tls_client_crl: Some(fake_crl),
+                    ..Default::default()
+                },
+                "tls_client_crl needs tls_client_ca",
+            ),
+            (
+                CertificateConf {
+                    tls_client_ca: Some(fake_ca),
+                    tls_client_auth: Some("verify".to_string()),
+                    ..Default::default()
+                },
+                "tls_client_auth should be require, optional or none",
+            ),
+        ] {
+            let err = conf.validate().unwrap_err().to_string();
+            assert!(err.contains(expected), "{err}");
+        }
+
+        // Hash reflects file contents on disk for tls_client_ca and tls_client_crl.
+        let dir = tempfile::tempdir().unwrap();
+        let ca_path = dir.path().join("ca.pem");
+        let crl_path = dir.path().join("crl.pem");
+        std::fs::write(
+            &ca_path,
+            "-----BEGIN CERTIFICATE-----\nAAA\n-----END CERTIFICATE-----",
+        )
+        .unwrap();
+        std::fs::write(
+            &crl_path,
+            "-----BEGIN X509 CRL-----\nBBB\n-----END X509 CRL-----",
+        )
+        .unwrap();
+        let conf = CertificateConf {
+            tls_client_ca: Some(ca_path.to_string_lossy().into_owned()),
+            tls_client_crl: Some(crl_path.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let initial_hash = conf.hash_key();
+        std::fs::write(
+            &crl_path,
+            "-----BEGIN X509 CRL-----\nCCC\n-----END X509 CRL-----",
+        )
+        .unwrap();
+        assert_ne!(initial_hash, conf.hash_key());
     }
     #[test]
     fn test_includes() {
@@ -5941,5 +6371,43 @@ send_proxy_protocol = "v2"
             .unwrap();
             assert_eq!(true, stream.validate().is_ok(), "{extra}");
         }
+    }
+
+    #[test]
+    fn test_listener_tls_files_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca_path = dir.path().join("ca.pem");
+        let crl_path = dir.path().join("crl.pem");
+        std::fs::write(&ca_path, "ca-v1").unwrap();
+        std::fs::write(&crl_path, "crl-v1").unwrap();
+
+        let empty_server = ServerConf::default();
+        assert_eq!(None, empty_server.tls_files_hash());
+        let empty_stream = StreamConf::default();
+        assert_eq!(None, empty_stream.tls_files_hash());
+
+        let mut server = ServerConf {
+            tls_client_ca: Some(ca_path.to_string_lossy().into_owned()),
+            tls_client_crl: Some(crl_path.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let mut stream = StreamConf {
+            tls_client_ca: Some(ca_path.to_string_lossy().into_owned()),
+            tls_client_crl: Some(crl_path.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        assert_eq!(None, server.tls_files_hash());
+        assert_eq!(None, stream.tls_files_hash());
+
+        server.global_certificates = Some(true);
+        stream.global_certificates = Some(true);
+        let s_hash_1 = server.tls_files_hash();
+        let st_hash_1 = stream.tls_files_hash();
+        assert!(s_hash_1.is_some());
+        assert_eq!(s_hash_1, st_hash_1);
+
+        std::fs::write(&crl_path, "crl-v2").unwrap();
+        assert_ne!(s_hash_1, server.tls_files_hash());
+        assert_ne!(st_hash_1, stream.tls_files_hash());
     }
 }

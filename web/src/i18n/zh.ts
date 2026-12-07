@@ -138,6 +138,23 @@ export default {
     restartItemsLabel: "需重启生效的变更项",
     previewFail: "Dry-Run 预览失败",
   },
+  conflictDialog: {
+    title: "检测到配置并发冲突",
+    description:
+      "存储中的条目（{{target}}）在你打开后已被其他会话或自动化流程修改。",
+    expectedDigest: "预期摘要",
+    currentDigest: "当前摘要",
+    absent: "原不存在（新建）",
+    deleted: "已被删除",
+    latestStored: "存储中的最新配置",
+    yourChanges: "你当前待保存的修改",
+    deletedNotice: "该条目在存储中已被删除。",
+    reloadLatest: "刷新最新配置",
+    forceOverwrite: "强制覆盖保存",
+    forceRemove: "强制删除",
+    reloadedToast: "已刷新存储中的最新配置",
+    historyConflictToast: "该条目在恢复前已被并发修改，已刷新最新配置，请重新确认后再恢复。",
+  },
   quickSite: {
     trigger: "快速建站",
     title: "快速建站向导",
@@ -506,6 +523,10 @@ export default {
     gracefulShutdownTimeout: "优雅关闭时长",
     gracefulShutdownTimeoutPlaceholder: "输入优雅关闭时长(如10s)",
     gracefulShutdownTimeoutTips: "优雅关闭时等待进行中请求结束的最长时间。",
+    shutdownDrainDelay: "退出排流延迟",
+    shutdownDrainDelayPlaceholder: "输入收到SIGTERM后的排流等待时长(如10s)",
+    shutdownDrainDelayTips:
+      "收到 SIGTERM 后等待多久再关闭监听端口。等待期间 /health 立即返回 503 与 draining: true，便于负载均衡器摘除流量。留空则立即关闭监听。",
     autoRestartCheckInterval: "自动重启检测间隔",
     autoRestartCheckIntervalPlaceholder: "输入自动重启检测间隔(如30s)",
     autoRestartCheckIntervalTips: "文件配置变更轮询间隔（需要重启类变更）。",
@@ -685,7 +706,7 @@ export default {
     tlsClientCaPlaceholder:
       "输入用于校验客户端证书的 CA（PEM、base64 或 PEM 文件路径）",
     tlsClientCaTips:
-      "配置后 server 会向每个客户端要证书（双向 TLS）。需要启用全局证书。证书内容可通过 $tls_client_subject、$tls_client_fingerprint、$tls_client_serial、$tls_client_verified 获取。",
+      "配置后 server 会向每个客户端要证书（双向 TLS）。需要启用全局证书，并支持配置热重载与磁盘文件变更自动重载。证书内容可通过 $tls_client_subject、$tls_client_fingerprint、$tls_client_serial、$tls_client_verified 获取。",
     tlsClientAuth: "客户端证书",
     tlsClientAuthTips:
       "require（配了客户端 CA 时的默认值）：没有证书的客户端握手失败；optional：放行。校验不通过的证书在两种模式下都会被拒绝。",
@@ -693,7 +714,7 @@ export default {
     tlsClientCrlPlaceholder:
       "输入用于校验已吊销客户端证书的 X.509 CRL（PEM、base64 或 PEM 文件路径）",
     tlsClientCrlTips:
-      "在双向 TLS 校验时检查证书吊销列表，OpenSSL 与 rustls 构建均支持。需要配置客户端 CA。",
+      "在双向 TLS 校验时检查证书吊销列表，OpenSSL 与 rustls 构建均支持。需要配置客户端 CA，支持配置热重载与磁盘文件变更自动重载。",
     tlsSettingsRustlsTips:
       "当前 rustls 构建不支持这些选项：固定提供 TLS 1.2/1.3 与 rustls 默认密码套件。请清空该值，或改用 openssl 构建。",
     tcpFastOpen: "tcp快速打开",
@@ -768,7 +789,7 @@ export default {
     tlsClientCaPlaceholder:
       "输入用于校验客户端证书的 CA（PEM、base64 或 PEM 文件路径）",
     tlsClientCaTips:
-      "在四层 TLS 握手时要求客户端出示证书（双向 TLS）。需要开启终结 TLS。",
+      "在四层 TLS 握手时要求客户端出示证书（双向 TLS）。需要开启终结 TLS，支持配置热重载与磁盘文件变更自动重载。",
     tlsClientAuth: "客户端证书",
     tlsClientAuthTips:
       "require（配了客户端 CA 时的默认值）：没有证书的客户端握手失败；optional：放行。校验不通过的证书在两种模式下都会被拒绝。",
@@ -776,7 +797,7 @@ export default {
     tlsClientCrlPlaceholder:
       "输入用于校验已吊销客户端证书的 X.509 CRL（PEM、base64 或 PEM 文件路径）",
     tlsClientCrlTips:
-      "在四层双向 TLS 校验时检查证书吊销列表，OpenSSL 与 rustls 构建均支持。需要配置客户端 CA。",
+      "在四层双向 TLS 校验时检查证书吊销列表，OpenSSL 与 rustls 构建均支持。需要配置客户端 CA，支持配置热重载与磁盘文件变更自动重载。",
     connectTimeout: "建连超时",
     connectTimeoutPlaceholder: "覆盖上游默认 TCP 建连超时(如 5s)",
     idleTimeout: "空闲超时",
@@ -841,6 +862,10 @@ export default {
       "上游没有可用后端（都不健康、熔断打开），或者连不上且没有剩余重试时，请求改发到这里。上游返回的响应永远不会转过来。",
     rewrite: "路径重写",
     rewritePlaceholder: "输入路径重写规则(如^/api/ /)",
+    matchMethods: "匹配请求方法",
+    matchMethodsPlaceholder: "输入 HTTP 方法（如 GET 或 HEAD）",
+    matchMethodsTips:
+      "可选的 HTTP 方法列表（不区分大小写，如 GET、HEAD、PURGE）。方法不匹配时继续向下匹配更低优先级的 location；权重相同时激活条件数更多者优先。",
     matchHeaders: "匹配请求头",
     matchHeadersPlaceholder: "输入请求头条件(如X-Env:prod或X-Env)",
     matchQuery: "匹配查询参数",
@@ -963,6 +988,9 @@ export default {
       "输入 HTTP/2 每个流的流控窗口，如 8mib（1 至 2GiB - 1）",
     h2ConnectionWindowSize: "H2 连接窗口大小",
     h2ConnectionWindowSizePlaceholder: "输入 HTTP/2 连接级流控窗口，如 8mib",
+    h2PingInterval: "H2 心跳探活间隔",
+    h2PingIntervalPlaceholder:
+      "输入上游 HTTP/2 PING 心跳探测间隔（如 15s），仅 H2/H2H1 有效",
     sni: "Sni",
     sniPlaceholder: "输入sni的名称（如 api.example.com 或 $host）",
     sniTips:
@@ -978,6 +1006,10 @@ export default {
       "输入后端失败状态码(如400,500,502,503,504)",
     backendStatsInterval: "后端统计间隔",
     backendStatsIntervalPlaceholder: "输入后端统计间隔(如60s)",
+    backendSlowThreshold: "慢响应头熔断阈值",
+    backendSlowThresholdPlaceholder: "输入上游响应头耗时阈值(如500ms)",
+    backendSlowThresholdTips:
+      "仅统计等待上游响应头的时间（不含流式或大文件传输）；超时仍会完成当前响应，并作为慢故障计入后端统计与熔断状态机。",
     circuitBreakMaxConsecutiveFailures: "熔断最大连续失败次数(只可填写整数)",
     circuitBreakMaxConsecutiveFailuresPlaceholder: "输入熔断最大连续失败次数",
     circuitBreakMaxFailurePercent: "熔断最大失败百分比",
@@ -1014,6 +1046,7 @@ export default {
     empty: "还没有配置证书",
     sectionBasic: "基础",
     sectionPem: "PEM 材料",
+    sectionClientTls: "客户端证书校验 (mTLS)",
     name: "名称",
     namePlaceholder: "输入证书名称",
     certificate: "证书",
@@ -1067,6 +1100,21 @@ export default {
       "向证书里写明的 OCSP 响应服务查询，并在握手时把它的应答随证书一起发给客户端，客户端不必再去问 CA。证书链里需要有签发者的证书。默认关闭。",
     dnsProviderTips:
       "未设置与 Manual 效果相同：TXT 记录只会打印到日志，需要手动添加。",
+    tlsClientCa: "客户端 CA",
+    tlsClientCaPlaceholder:
+      "输入用于校验该证书 SNI 客户端证书的 CA（PEM、base64 或 PEM 文件路径）",
+    tlsClientCaTips:
+      "为该证书的域名覆盖监听器上的客户端 CA（仅支持 OpenSSL 构建）。磁盘上的 CA 文件变更会自动热重载。",
+    tlsClientAuth: "客户端证书",
+    tlsClientAuthTips:
+      "未设置时继承监听器策略；require 要求提供有效客户端证书；optional 为提供证书则校验、未提供也放行；none 可在开启双向 TLS 的监听器上为当前证书域名显式关闭客户端校验。ACME acme-tls/1 验证握手会自动豁免客户端校验；同一域名的 RSA/ECDSA 双证书必须配置一致的客户端校验策略。",
+    tlsClientCrl: "客户端证书吊销列表 (CRL)",
+    tlsClientCrlPlaceholder:
+      "输入用于校验已吊销客户端证书的 X.509 CRL（PEM、base64 或 PEM 文件路径）",
+    tlsClientCrlTips:
+      "校验证书级双向 TLS 的证书吊销列表（需同时在本证书条目配置客户端 CA）。磁盘上的 CRL 文件变更会自动热重载。",
+    tlsClientRustlsTips:
+      "单证书粒度的双向 TLS 仅支持 openssl 构建，tls-rustls 构建会在配置校验时拒绝。请清空当前值，或改在 Server / Stream 监听器层面配置客户端校验。",
     remark: "备注",
     issuer: "签发机构",
     validFrom: "生效时间",
@@ -1125,6 +1173,9 @@ export default {
       "给脚本用的令牌，请求时带 Authorization: Bearer <token>。每项是名称加 token 的 SHA-256，token 本身不保存。删除一项即吊销对应的 token。",
     adminReadonlyTokens: "只读 API Token",
     adminReadonlyTokensTips: "只能读取、不能修改配置也不能重启的 API token。",
+    adminEnableMcp: "启用 MCP 服务",
+    adminEnableMcpTips:
+      "可选在 <path>/api/mcp 暴露无状态 MCP Streamable HTTP 接口以查看和管理配置。通过 MCP 禁止修改或删除 admin 插件，也不提供服务重启操作。",
     dirPath: "目录",
     dirPathPlaceholder: "输入使用静态服务的目录",
     dirIndex: "默认文件",
@@ -1730,7 +1781,7 @@ export default {
   diagnostics: {
     title: "诊断工具",
     description:
-      "在线仿真路由匹配优先级与插件链路，并查看近期 5xx、Dry-Run 拦截及重载失败事件。",
+      "在线仿真路由匹配优先级与插件链路，并查看近期 5xx、慢响应、四层异常、Dry-Run 拦截及重载失败事件。",
     tabRouteMatch: "路由匹配仿真器",
     tabRecentEvents: "近期异常与拦截",
     simulatorTitle: "模拟请求参数",

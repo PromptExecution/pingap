@@ -32,16 +32,18 @@ use async_trait::async_trait;
 use bstr::ByteSlice;
 use bytes::BytesMut;
 use pingap_certificate::{
-    CertificateProvider, GlobalCertificate, TlsSettingParams,
+    CertificateProvider, ClientAuthPolicy, GlobalCertificate,
+    ListenerClientAuth, TlsSettingParams,
 };
 use pingap_config::StreamConf;
 use pingap_core::ja4::{
     ClientHelloRef, MAX_CLIENT_HELLO_SIZE, extract_sni, read_client_hello_ref,
 };
 use pingap_core::{
-    AddrStr, ProxyProtocolTlvs, ProxyProtocolVersion, TlsClientCert,
-    TlsHandshakeInfo, UpstreamInstance, is_trusted_proxy,
-    new_proxy_protocol_header, new_tcp_keepalive, now_ms, unix_socket_path,
+    AddrStr, ProxyProtocolTlvs, ProxyProtocolVersion, RecentEvent,
+    RecentEventKind, TlsClientCert, TlsHandshakeInfo, UpstreamInstance,
+    is_trusted_proxy, new_proxy_protocol_header, new_tcp_keepalive, now_ms,
+    record_recent_event, unix_socket_path,
 };
 use pingap_logger::{
     StreamLogContext, StreamLogger, parse_access_log_directive,
@@ -59,10 +61,10 @@ use pingora::server::ShutdownWatch;
 use pingora::server::configuration::ServerConf as PingoraServerConf;
 use pingora::services::ServiceWithDependents;
 use pingora::services::listening::Service;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -830,12 +832,66 @@ fn write_stream_access_log(
     }
 }
 
+fn is_stream_error_result(result: &str) -> bool {
+    matches!(
+        result,
+        "no_healthy_backend"
+            | "connect_failed"
+            | "upstream_not_found"
+            | "no_route"
+            | "relay_error"
+            | "proxy_protocol_error"
+            | "sni_timeout"
+            | "max_connections"
+    )
+}
+
+fn record_stream_error_recent_event(entry: &StreamSessionLog<'_>) {
+    if !is_stream_error_result(entry.result) {
+        return;
+    }
+    let elapsed_ms = entry.started.elapsed().as_millis();
+    let message = if entry.backend.is_empty() {
+        format!(
+            "stream {}: {} (tx={}B rx={}B {}ms)",
+            entry.stream,
+            entry.result,
+            entry.tx_bytes,
+            entry.rx_bytes,
+            elapsed_ms
+        )
+    } else {
+        format!(
+            "stream {}: {} backend={} (tx={}B rx={}B {}ms)",
+            entry.stream,
+            entry.result,
+            entry.backend,
+            entry.tx_bytes,
+            entry.rx_bytes,
+            elapsed_ms
+        )
+    };
+    record_recent_event(RecentEvent {
+        kind: RecentEventKind::StreamError,
+        server: Some(entry.stream.to_string()),
+        category: (!entry.upstream.is_empty())
+            .then(|| entry.upstream.to_string()),
+        host: entry.sni.filter(|s| !s.is_empty()).map(str::to_string),
+        client_ip: entry
+            .client_addr
+            .map(|addr| addr.ip().to_canonical().to_string()),
+        message,
+        ..Default::default()
+    });
+}
+
 fn finish_stream_session(
     runtime: Option<&StreamRuntime>,
     logger_tx: Option<&Sender<BytesMut>>,
     startup_sink_key: Option<&str>,
     entry: StreamSessionLog<'_>,
 ) {
+    record_stream_error_recent_event(&entry);
     stream_connection_close(
         entry.stream,
         entry.upstream,
@@ -1410,6 +1466,109 @@ fn add_stream_endpoint(
     }
 }
 
+static STREAM_TLS_REGISTRY: LazyLock<
+    parking_lot::RwLock<AHashMap<String, Arc<crate::ListenerTlsEntry>>>,
+> = LazyLock::new(|| parking_lot::RwLock::new(AHashMap::new()));
+
+/// Precompiled TLS client auth update ready to commit to a live stream listener.
+pub struct PreparedStreamTlsReload {
+    name: String,
+    policy: ClientAuthPolicy,
+    files_hash: Option<u64>,
+}
+
+impl PreparedStreamTlsReload {
+    /// Swaps the precompiled policy into the registered live stream listener,
+    /// returning whether a registered TLS stream listener existed.
+    pub fn apply(self) -> bool {
+        let Some(entry) =
+            STREAM_TLS_REGISTRY.read().get(self.name.as_str()).cloned()
+        else {
+            return false;
+        };
+        entry.store_policy(self.policy, self.files_hash);
+        true
+    }
+}
+
+/// Validates and prepares a stream listener's TLS client authentication
+/// reload without mutating live state. Returns `Ok(None)` for passthrough
+/// streams (`global_certificates != Some(true)`).
+pub fn prepare_stream_tls_reload(
+    name: &str,
+    conf: &StreamConf,
+) -> Result<Option<PreparedStreamTlsReload>> {
+    if !conf.global_certificates.unwrap_or_default() {
+        return Ok(None);
+    }
+    let optional = conf
+        .tls_client_auth
+        .as_deref()
+        .is_some_and(|mode| mode.trim() == "optional");
+    let policy = ClientAuthPolicy::from_listener(
+        name,
+        conf.tls_client_ca.as_deref(),
+        optional,
+        conf.tls_client_crl.as_deref(),
+    )
+    .map_err(|e| Error::Common {
+        category: "tls".to_string(),
+        message: e.to_string(),
+    })?;
+    Ok(Some(PreparedStreamTlsReload {
+        name: name.to_string(),
+        policy,
+        files_hash: conf.tls_files_hash(),
+    }))
+}
+
+/// Compiles and immediately swaps a TLS stream listener's client auth policy.
+pub fn try_reload_stream_tls(name: &str, conf: &StreamConf) -> Result<bool> {
+    Ok(prepare_stream_tls_reload(name, conf)?
+        .is_some_and(PreparedStreamTlsReload::apply))
+}
+
+/// Reloads listener client authentication CAs/CRLs for live registered TLS
+/// stream listeners whose on-disk `tls_client_ca`/`tls_client_crl` hashes changed.
+pub fn try_reload_stream_tls_files(
+    streams: &HashMap<String, StreamConf>,
+) -> (Vec<String>, Vec<String>) {
+    let mut updated = Vec::new();
+    let mut errors = Vec::new();
+    let mut names: Vec<&String> = streams.keys().collect();
+    names.sort();
+    for name in names {
+        let Some(conf) = streams.get(name) else {
+            continue;
+        };
+        if !conf.global_certificates.unwrap_or_default() {
+            continue;
+        }
+        let Some(entry) =
+            STREAM_TLS_REGISTRY.read().get(name.as_str()).cloned()
+        else {
+            continue;
+        };
+        let optional = conf
+            .tls_client_auth
+            .as_deref()
+            .is_some_and(|mode| mode.trim() == "optional");
+        let owner = format!("stream({name})");
+        match entry.reload_if_hash_changed(
+            &owner,
+            conf.tls_client_ca.as_deref(),
+            optional,
+            conf.tls_client_crl.as_deref(),
+            conf.tls_files_hash(),
+        ) {
+            Ok(true) => updated.push(name.clone()),
+            Ok(false) => {},
+            Err(err) => errors.push(err),
+        }
+    }
+    (updated, errors)
+}
+
 /// Builder that turns a `[streams.<name>]` entry into a Pingora listening
 /// service isolated from HTTP `ProxyHttp` servers.
 pub struct StreamServer {
@@ -1482,9 +1641,11 @@ impl StreamServer {
         let socket_opts = stream_socket_options(&self.conf);
         let terminated_tls = self.app.terminated_tls;
         let proxy_protocol = self.conf.proxy_protocol.unwrap_or(false);
-        let tls = terminated_tls.then(|| {
+        let listener_auth = terminated_tls.then(ListenerClientAuth::disabled);
+        let tls = listener_auth.as_ref().map(|auth| {
             let dynamic_cert =
-                GlobalCertificate::new(self.certificate_provider.clone());
+                GlobalCertificate::new(self.certificate_provider.clone())
+                    .with_listener_auth(auth.clone());
             let params = TlsSettingParams {
                 server_name: self.name.clone(),
                 enabled_h2: false,
@@ -1544,6 +1705,13 @@ impl StreamServer {
                 tls.as_ref(),
                 &self.server_conf,
             )?;
+        }
+        if announce && let Some(auth) = listener_auth {
+            let entry = Arc::new(crate::ListenerTlsEntry::new(
+                auth,
+                self.conf.tls_files_hash(),
+            ));
+            STREAM_TLS_REGISTRY.write().insert(self.name, entry);
         }
         Ok(service)
     }
@@ -2987,5 +3155,192 @@ mod tests {
         let _ = stop_tx.send(true);
         let _ = timeout(Duration::from_secs(2), srv_task).await;
         up_task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_stream_client_auth_hot_reload_and_file_watch() {
+        use pingap_certificate::rcgen;
+
+        struct Cleanup(&'static str);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                STREAM_TLS_REGISTRY.write().remove(self.0);
+            }
+        }
+        const STREAM_NAME: &str = "stream-mtls-live-test";
+        let _cleanup = Cleanup(STREAM_NAME);
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut ca_params =
+            rcgen::CertificateParams::new(vec!["ca.test".to_string()]).unwrap();
+        ca_params.is_ca =
+            rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::CrlSign,
+        ];
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let issuer =
+            rcgen::Issuer::from_ca_cert_pem(&ca_cert.pem(), &ca_key).unwrap();
+        let t1 = rcgen::date_time_ymd(2026, 1, 1);
+        let t2 = rcgen::date_time_ymd(2036, 1, 1);
+        let mk_crl = |num: u64| {
+            rcgen::CertificateRevocationListParams {
+                this_update: t1,
+                next_update: t2,
+                crl_number: rcgen::SerialNumber::from(num),
+                issuing_distribution_point: None,
+                revoked_certs: vec![],
+                key_identifier_method: rcgen::KeyIdMethod::Sha256,
+            }
+            .signed_by(&issuer)
+            .unwrap()
+            .pem()
+            .unwrap()
+        };
+        let ca_path = dir.path().join("ca.pem");
+        let crl_path = dir.path().join("crl.pem");
+        std::fs::write(&ca_path, ca_cert.pem()).unwrap();
+        std::fs::write(&crl_path, mk_crl(1)).unwrap();
+
+        let mut conf = StreamConf {
+            addr: "127.0.0.1:0".to_string(),
+            upstream: Some("up".to_string()),
+            global_certificates: Some(true),
+            tls_client_ca: Some(ca_path.to_string_lossy().into_owned()),
+            tls_client_crl: Some(crl_path.to_string_lossy().into_owned()),
+            tls_client_auth: Some("require".to_string()),
+            ..Default::default()
+        };
+        struct EmptyCerts;
+        impl CertificateProvider for EmptyCerts {
+            fn get(
+                &self,
+                _sni: &str,
+            ) -> Option<Arc<pingap_certificate::TlsCertificate>> {
+                None
+            }
+            fn list(&self) -> Arc<pingap_certificate::DynamicCertificates> {
+                Arc::new(AHashMap::new())
+            }
+            fn store(&self, _data: pingap_certificate::DynamicCertificates) {}
+        }
+
+        let ctx = StreamContext {
+            stream_provider: StaticStreams::new(STREAM_NAME, &conf),
+            upstream_provider: Arc::new(StaticUpstreams(AHashMap::new())),
+            certificate_provider: Arc::new(EmptyCerts),
+            server_conf: Arc::new(PingoraServerConf::default()),
+            logger: None,
+        };
+        let _service =
+            StreamServer::new(STREAM_NAME.to_string(), conf.clone(), ctx)
+                .unwrap()
+                .build_service()
+                .unwrap();
+
+        let entry =
+            STREAM_TLS_REGISTRY.read().get(STREAM_NAME).unwrap().clone();
+        let p_initial = entry.auth.load().policy_id();
+        assert_ne!(0, p_initial);
+        assert_eq!(true, entry.auth.load().is_require());
+
+        // Hot-reload `require` -> `optional`.
+        conf.tls_client_auth = Some("optional".to_string());
+        assert_eq!(true, try_reload_stream_tls(STREAM_NAME, &conf).unwrap());
+        let p_opt = entry.auth.load().policy_id();
+        assert_ne!(p_initial, p_opt);
+        assert_eq!(false, entry.auth.load().is_require());
+
+        // On-disk CRL update reloads via file watcher; invalid write returns error and keeps prior policy.
+        let streams = HashMap::from([(STREAM_NAME.to_string(), conf.clone())]);
+        std::fs::write(&crl_path, "not a crl").unwrap();
+        let (updated, errors) = try_reload_stream_tls_files(&streams);
+        assert_eq!(true, updated.is_empty());
+        assert_eq!(1, errors.len());
+        assert_eq!(p_opt, entry.auth.load().policy_id());
+
+        std::fs::write(&crl_path, mk_crl(2)).unwrap();
+        let (updated, errors) = try_reload_stream_tls_files(&streams);
+        assert_eq!(vec![STREAM_NAME.to_string()], updated);
+        assert_eq!(true, errors.is_empty());
+        assert_ne!(p_opt, entry.auth.load().policy_id());
+    }
+
+    #[test]
+    fn test_finish_stream_session_records_stream_errors() {
+        let client_addr: SocketAddr = "192.0.2.55:44123".parse().unwrap();
+        let err_stream = "stream-recent-err-test";
+        let non_err_stream = "stream-recent-ok-test";
+
+        for result in
+            ["ok", "client_eof", "ip_denied", "idle_timeout", "shutdown"]
+        {
+            finish_stream_session(
+                None,
+                None,
+                None,
+                StreamSessionLog {
+                    stream: non_err_stream,
+                    started: Instant::now(),
+                    client_addr: Some(client_addr),
+                    sni: Some("ok.example.com"),
+                    upstream: "up_tcp",
+                    backend: "10.0.0.1:9000",
+                    connect_time_ms: Some(1),
+                    tx_bytes: 10,
+                    rx_bytes: 20,
+                    result,
+                    tls_version: None,
+                    tls_cipher: None,
+                    tls_client_cert: None,
+                    proxy_protocol_tlvs: None,
+                },
+            );
+        }
+        assert!(
+            !pingap_core::recent_events(
+                Some(RecentEventKind::StreamError),
+                pingap_core::MAX_RECENT_EVENTS
+            )
+            .into_iter()
+            .any(|ev| ev.server.as_deref() == Some(non_err_stream))
+        );
+
+        finish_stream_session(
+            None,
+            None,
+            None,
+            StreamSessionLog {
+                stream: err_stream,
+                started: Instant::now(),
+                client_addr: Some(client_addr),
+                sni: Some("db.example.com"),
+                upstream: "pg_primary",
+                backend: "10.0.0.9:5432",
+                connect_time_ms: None,
+                tx_bytes: 64,
+                rx_bytes: 0,
+                result: "connect_failed",
+                tls_version: None,
+                tls_cipher: None,
+                tls_client_cert: None,
+                proxy_protocol_tlvs: None,
+            },
+        );
+        let recorded = pingap_core::recent_events(
+            Some(RecentEventKind::StreamError),
+            pingap_core::MAX_RECENT_EVENTS,
+        )
+        .into_iter()
+        .find(|ev| ev.server.as_deref() == Some(err_stream))
+        .expect("StreamError event recorded");
+        assert_eq!(RecentEventKind::StreamError, recorded.kind);
+        assert_eq!(Some("pg_primary"), recorded.category.as_deref());
+        assert_eq!(Some("db.example.com"), recorded.host.as_deref());
+        assert_eq!(Some("192.0.2.55"), recorded.client_ip.as_deref());
+        assert!(recorded.message.contains("connect_failed"));
+        assert!(recorded.message.contains("10.0.0.9:5432"));
     }
 }

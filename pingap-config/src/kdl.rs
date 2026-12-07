@@ -34,6 +34,7 @@ fn is_always_list(field: &str) -> bool {
             | "proxy_add_headers"
             | "webhook_notifications"
             | "webhook_headers"
+            | "match_methods"
             | "match_headers"
             | "match_query"
             | "match_cookies"
@@ -855,6 +856,7 @@ basic {
     worker_threads 4
     daemon #true
     grace_period "10s"
+    shutdown_drain_delay "10s"
 }
 "#;
         let toml_str = convert_kdl_to_toml(kdl_input).unwrap();
@@ -863,6 +865,7 @@ basic {
         assert_eq!(basic["worker_threads"].as_integer().unwrap(), 4);
         assert_eq!(basic["daemon"].as_bool().unwrap(), true);
         assert_eq!(basic["grace_period"].as_str().unwrap(), "10s");
+        assert_eq!(basic["shutdown_drain_delay"].as_str().unwrap(), "10s");
     }
 
     #[test]
@@ -1087,6 +1090,7 @@ labels = ["cluster:sh-prod"]
 trusted_proxies = ["10.0.0.0/8"]
 
 [locations.app]
+match_methods = ["GET"]
 match_headers = ["X-Env=prod"]
 plugins = ["deny"]
 
@@ -1127,6 +1131,7 @@ basic {
     labels "cluster:$ENV:CLUSTER"
 }
 location "app" {
+    match_methods "GET"
     match_headers "X-Env=prod"
     match_query "debug=1"
     match_cookies "beta=1"
@@ -1144,7 +1149,12 @@ location "app" {
         };
         assert_eq!(Some(1), list("basic", None, "trusted_proxies"));
         assert_eq!(Some(1), list("basic", None, "labels"));
-        for key in ["match_headers", "match_query", "match_cookies"] {
+        for key in [
+            "match_methods",
+            "match_headers",
+            "match_query",
+            "match_cookies",
+        ] {
             assert_eq!(Some(1), list("locations", Some("app"), key), "{key}");
         }
     }
@@ -1188,6 +1198,7 @@ location "app" {
 [basic]
 worker_threads = 4
 daemon = false
+shutdown_drain_delay = "10s"
 
 [upstreams.backend]
 addrs = ["127.0.0.1:8080", "127.0.0.1:8081"]
